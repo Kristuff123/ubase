@@ -4,6 +4,12 @@ node_modules
 .gitignore
 data
 backups
+deploy/secrets
+deploy/.env
+.env
+.env.*
+!.env.example
+e2e
 tests
 coverage
 playwright-report

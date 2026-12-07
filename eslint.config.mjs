@@ -25,10 +25,6 @@ const config = [
       // Kod serwerowy używa `any` w miejscach, gdzie typy better-sqlite3 są zbyt wąskie.
       "@typescript-eslint/no-explicit-any": "warn",
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
-      // Reguła React Compilera: odczyt API przeglądarki (localStorage, DOM) musi
-      // odbywać się w efekcie — inaczej SSR i klient dają różny pierwszy render.
-      // Zostawiamy jako ostrzeżenie, bo wzorzec jest tu poprawny i zamierzony.
-      "react-hooks/set-state-in-effect": "warn",
     },
   },
 ];

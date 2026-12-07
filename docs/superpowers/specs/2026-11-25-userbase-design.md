@@ -1,8 +1,11 @@
 # Userbase — baza pracowników i dostępów (dokument projektowy)
 
 Data: 2026-11-25
-Status: do zatwierdzenia przez właściciela projektu
+Status: historyczny projekt; aktualny stan implementacji i odstępstwa opisuje §19
 Autor: zCode (na podstawie rozmowy z działem IT)
+
+Sekcje 1–18 zachowują pierwotne założenia z 2026-11-25. Nie wszystkie odpowiadają
+obecnemu kodowi; aktualne procedury operacyjne znajdują się w `README.md` i `AGENTS.md`.
 
 ## 1. Po co to powstaje
 
@@ -413,10 +416,10 @@ implementacja różni się od pierwotnych założeń. **Stan: v1 kompletne i prz
 | Kartoteka pracowników (CRUD, archiwum, przywracanie) | ✅ | Lista + kartoteka, wyszukiwarka odporna na polskie znaki |
 | Dostępy i sekrety (7 kategorii + „inne") | ✅ | Szyfrowanie per pole, reveal z 30-sekundowym oknem i audytem |
 | Generator haseł | ✅ | 8 znaków, małe litery, maks. 3 cyfry (parametry konfigurowalne) |
-| 2FA (TOTP) + kody odzyskiwania | ✅ | Wymuszane dla admina/operatora, reset przez administratora |
+| 2FA (TOTP) + kody odzyskiwania | ✅ | Dostępne dla każdej roli, po włączeniu wymagane przy logowaniu; reset przez administratora. Konfiguracja nie jest wymuszana według roli |
 | Sesje, CSRF, rate limit, blokada konta | ✅ | Idle 30 min, absolute 12 h, step-up reauth 5 min |
 | Audyt append-only z hash chain | ✅ | Weryfikacja łańcucha, eksport CSV, komplet etykiet |
-| Import z Excela | ✅ | Kreator 4-krokowy, rozwiązywanie jednostek, licznik z serwera |
+| Import z Excela i CSV | ✅ | Kreator 4-krokowy, wybór jednego z wielu arkuszy, rozwiązywanie jednostek i duplikatów w pliku, licznik z serwera |
 | Administracja (konta, jednostki, kategorie, klucze) | ✅ | Twardy limit 5 kont, reset hasła i 2FA |
 | Kopie zapasowe + rotacja KEK | ✅ | `VACUUM INTO` + AES-256-GCM, retencja 14 kopii |
 | Docker + Caddy (auto-TLS) | ✅ | Trzyetapowy build, użytkownik nieuprzywilejowany, `no-new-privileges` |
@@ -426,8 +429,10 @@ implementacja różni się od pierwotnych założeń. **Stan: v1 kompletne i prz
 | Wersja | Plik | Zawartość |
 | --- | --- | --- |
 | v1 | `001_init.sql` | Wszystkie tabele, triggery append-only na `audit_events` |
-| v2 | `002_seed_categories.sql` | 7 kategorii systemowych z definicjami pól (JSON) |
+| v2 | `002_seed_categories.sql` | 7 kategorii systemowych + „inne”, z definicjami pól (JSON) |
 | v3 | `003_session_reauth.sql` | `sessions.reauth_at` — okno step-up dla podejrzenia sekretu |
+| v4 | `004_chip_number_format.sql` | Wybór dziesiętnego lub szesnastkowego zapisu numeru chipa |
+| v5 | `005_rate_limit_buckets.sql` | Trwałe limity prób, wspólne dla procesów używających tej samej bazy |
 
 Migracje stosuje `src/db/index.ts` przy pierwszym połączeniu, w transakcji, po numerze
 w nazwie pliku. `PRAGMA user_version` jest jedynym źródłem prawdy o wersji schematu.
@@ -440,8 +445,11 @@ w nazwie pliku. `PRAGMA user_version` jest jedynym źródłem prawdy o wersji sc
 - **Step-up reauth** — podejrzenie sekretu wymaga potwierdzenia hasła w oknie 5 minut
   (`sessions.reauth_at`). Okno jest per sesja, nie per użytkownik.
 - **Blokada konta** to dwa niezależne mechanizmy: licznik `failed_attempts` w bazie
-  (5 prób → 15 min, przeżywa restart) oraz rate limit per konto i per IP w pamięci
-  procesu (5/15 min i 10/5 min). Oba odpowiadają kodem `locked`/`rate_limited`.
+  (5 prób → 15 min) oraz rate limit per konto i per IP w SQLite (5/15 min i 10/5 min).
+  Oba przeżywają restart i odpowiadają kodem `locked`/`rate_limited`. Liczniki prób
+  używają stałych okien od pierwszej próby i transakcji `IMMEDIATE`, więc procesy
+  korzystające z tego samego pliku SQLite współdzielą stan bez utraty aktualizacji.
+  Klucze limitów są hashowane, a wygasłe wpisy usuwane podczas obsługi prób.
 - **Reset 2FA przez administratora** — endpoint `PATCH /api/admin/users/[id]` z
   `resetTotp: true`. Własnego 2FA nie da się zdjąć tą drogą (kod `self_totp`); do tego
   służy świadome `DELETE /api/account/2fa`.
@@ -454,15 +462,27 @@ Serwer liczy więc `importable` dokładnie tak, jak zrobi to `commitImport`, a k
 pokazuje tę liczbę i blokuje przycisk, gdy wynosi 0. Zmiana przypisania jednostki
 odświeża podgląd, bo liczba zależy od decyzji operatora.
 
+Rozszerzenie z 2026-12-04 obsługuje CSV UTF-8/BOM (przecinek/średnik, cytowanie,
+pola wielowierszowe) oraz jawny wybór jednego arkusza XLSX. Preview zwraca fazę
+`sheets` z `sheetNames`, gdy potrzebny jest wybór; `sheetName` jest następnie
+przesyłane w każdym żądaniu. Limity wynoszą 10 MB, 5000 wierszy, 100 kolumn i 32767
+znaków w komórce — przekroczenie jest błędem 400 zamiast cichego obcięcia danych.
+Duplikaty wewnątrz pliku są oznaczane przed zapisem, a tryb `onlyValid=false`
+wycofuje transakcję również po wykryciu brakującego imienia/nazwiska.
+
+CSV jest parsowany jako tekst bez konwersji zer początkowych. ExcelJS nadal ładuje
+cały XLSX do pamięci przed sprawdzeniem limitów arkusza; rozpakowany XML może być
+większy niż limit uploadu. To ograniczenie biblioteki, a nie gwarancja limitu pamięci.
+
 ### 19.5 Testy
 
 | Warstwa | Liczba | Zakres |
 | --- | --- | --- |
-| Integracyjne (Vitest) | 195 | API, sesje, role, szyfrowanie, audyt, import, generator, migracje |
-| Operacyjne (Vitest) | 15 | `scripts/backup.cjs` i `restore.cjs` jako osobne procesy: round-trip, retencja, ścieżki błędów |
-| E2E funkcjonalne (Playwright) | 69 | Logowanie, 2FA, role, audyt, import, administracja, konto |
+| Jednostkowe i integracyjne (Vitest) | 237 | API, sesje, role, szyfrowanie, audyt, import, generator, migracje, trwały rate limit |
+| Operacyjne (Vitest) | 28 | `scripts/backup.cjs`, `restore.cjs` i `restore-check.cjs` jako osobne procesy: round-trip, retencja, atomowa publikacja, ścieżki błędów, okresowa próba odtworzenia |
+| E2E funkcjonalne (Playwright) | 80 | Logowanie, 2FA, role, audyt ze stronicowaniem, import CSV/XLSX, administracja, konto, reset okien i trwałość motywu |
 | Wizualne (Playwright) | 10 | Zrzuty kluczowych ekranów, kontrast awatarów, szerokość strony i mobilnej tabeli |
-| Build + typy + lint | — | `tsc --noEmit`, `next build`, ESLint (0 błędów) |
+| Build + typy + lint | — | `tsc --noEmit`, `next build`, ESLint (0 błędów i ostrzeżeń, `--max-warnings 0`) |
 
 E2E testuje **build produkcyjny za TLS** (`e2e/server.mjs`), bo aplikacja ustawia
 cookie `Secure`, a Chromium odrzuca takie cookies po HTTP. Testy dzielą jedną bazę,
@@ -490,23 +510,27 @@ własny katalog tymczasowy i losowane klucze KEK/backup, więc nie dzielą stanu
 5. **Brak resetu 2FA w panelu** — osoba, która zgubiła telefon i kody, była trwale
    odcięta. Dodany endpoint + przycisk + wpis audytu.
 
-### 19.7 Znane ograniczenia
+### 19.7 Różnice względem pierwotnego projektu i granice wdrożenia
 
-- **Brak CSRF na `next.config.ts` headers** — CSP używa `'unsafe-inline'` dla skryptów
-  (wymóg hydratacji Nexta). Nonce to przyszłe ulepszenie, nie luka w obecnym modelu
-  (brak treści od użytkowników, brak CDN).
-- **Rate limit w pamięci procesu** — przy jednym kontenerze jest poprawny; przy
-  skalowaniu poziomym trzeba by przenieść liczniki do bazy lub Redisa.
-- **Brak CI** — plik workflow nie powstał; wszystkie polecenia weryfikacyjne są
-  opisane w `AGENTS.md` i uruchamiane lokalnie.
-- **Obraz Dockera nie został zbudowany w tym środowisku** — brak dostępu do registry
-  (`DeadlineExceeded` przy pobieraniu `docker/dockerfile`). Zweryfikowano natomiast
-  artefakt standalone, `docker compose config` (kod wyjścia 0) oraz pełny cykl
-  operacyjny bez Dockera: `db:init` → `backup` → `restore` → `rekey:dek`.
-- **Restore nie jest uruchamiany na kopii produkcyjnej** — logika backupu i odtworzenia
-  jest pokryta testami (`tests/ops/backup-restore.test.ts`), ale nikt nie odtwarza
-  cyklicznie prawdziwej kopii z `deploy/`. Warto dorzucić okresowy job, który odtwarza
-  ostatnią kopię do katalogu tymczasowego i porównuje liczniki.
+- **CSP i CI już istnieją.** `src/proxy.ts` generuje unikalny nonce odpowiedzi,
+  a `.github/workflows/ci.yml` uruchamia typy, testy, build, E2E, lint i budowanie obrazu.
+  CSRF jest osobną kontrolą: hash nagłówka tokenu musi odpowiadać sesji.
+- **Bez ORM i FTS5.** Implementacja używa bezpośrednich, parametryzowanych zapytań
+  `better-sqlite3` oraz wyszukiwania `LIKE` po znormalizowanych danych. Drizzle i FTS5
+  z §8/§12 nie są zależnościami ani elementami obecnego schematu.
+- **DEK per wersja, nie per sekret.** Pola są szyfrowane osobno z losowym IV i AAD
+  `access:<workerId>:<accessId>:<fieldKey>`, lecz używają DEK aktywnej wersji.
+  Cookie zawiera losowy token (w bazie SHA-256), z `SameSite=Lax`.
+- **Konfiguracja 2FA jest dobrowolna.** Po włączeniu TOTP drugi krok logowania jest
+  wymagany, ale onboarding admina/operatora z §5.2/§17 nie jest wymuszany przez kod.
+- **Retencja kopii to liczba plików.** Domyślnie 14 kopii, konfigurowane przez
+  `USERBASE_BACKUP_KEEP`; pierwotne „30 dni” nie opisuje obecnego działania.
+- **Jedna lokalna baza SQLite.** Trwałe limity są współdzielone przez procesy używające
+  tego samego pliku, ale nie dodają replikacji ani klastra na wielu hostach.
+- **Czynności wdrożeniowe poza repo.** Szyfrowanie dysku, kopie poza serwerem,
+  monitorowanie niezerowych kodów wyjścia i uruchomienie harmonogramów na serwerze
+  wymagają konfiguracji środowiska produkcyjnego. Testy syntetyczne nie dowodzą
+  poprawności konkretnej kopii produkcyjnej.
 
 ### 19.8 Defekty w skryptach operacyjnych (znalezione przy automatyzacji testów)
 

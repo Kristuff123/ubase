@@ -57,55 +57,50 @@ function writeSnapshot(targetPath) {
 }
 
 async function backup(targetDir) {
+  process.umask(0o077);
   fs.mkdirSync(targetDir, { recursive: true });
 
   if (!fs.existsSync(lib.dbPath())) lib.abort(`Baza nie istnieje: ${lib.dbPath()}`);
 
-  // Milisekundy + sufiks przy kolizji: dwie kopie w tej samej sekundzie nie mogą
-  // się nadpisać. `VACUUM INTO` odmawia zapisu do istniejącego pliku, więc kolizja
-  // zakończyłaby się błędem — albo, przy kopii szyfrowanej, cichym nadpisaniem.
-  const baseName = lib.uniqueBase(targetDir, `userbase-${lib.stamp()}`, [".db", ".db.enc"]);
-
-  // Snapshot powstaje w katalogu tymczasowym, nie obok docelowego pliku — nie zaśmieca
-  // katalogu kopii i nie wygląda jak kopia dla retencji.
+  // Plik docelowy pojawi się dopiero po weryfikacji. linkSync tworzy nazwę atomowo
+  // i odmawia nadpisania istniejącej kopii (rename na POSIX mógłby ją zastąpić).
+  const baseName = `userbase-${lib.stamp()}`;
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "userbase-backup-"));
+  let publishDir;
   try {
     const backupKey = lib.loadBackupKey();
-    let outputPath;
+    const rawPath = path.join(workDir, "snapshot.db");
+    writeSnapshot(rawPath);
+    verify(rawPath, "Snapshot");
 
+    // Staging na tym samym wolumenie jest wymagany przez atomowy hard link.
+    // Katalog 0700 chroni też metadane nieszyfrowanej kopii przed publikacją.
+    publishDir = fs.mkdtempSync(path.join(targetDir, ".userbase-publish-"));
+    fs.chmodSync(publishDir, 0o700);
+    const staged = path.join(publishDir, "pending");
+    const extension = backupKey ? ".db.enc" : ".db";
     if (backupKey) {
-      // Plik jawny nie może trafić do katalogu kopii — metadane (nazwiska, loginy) mają
-      // być zaszyfrowane razem z resztą.
-      const rawPath = path.join(workDir, "snapshot.db");
-      writeSnapshot(rawPath);
-
-      // Weryfikacja PRZED szyfrowaniem: taniej sprawdzić plik jawny niż odszyfrowywać
-      // go z powrotem, a błąd i tak trzeba zgłosić przed zapisem kopii.
-      verify(rawPath, "Snapshot");
-
-      outputPath = path.join(targetDir, `${baseName}.db.enc`);
-      await lib.encryptFile(rawPath, outputPath, backupKey);
-      lib.ok(`Zaszyfrowano AES-256-GCM: ${outputPath}`);
-
-      // Kopia zaszyfrowana też musi być sprawdzona — to ona jest produktem.
-      // Odszyfrowanie dowodzi, że klucz i tag GCM są poprawne.
+      await lib.encryptFile(rawPath, staged, backupKey);
       const roundTrip = path.join(workDir, "round-trip.db");
-      lib.decryptFile(outputPath, roundTrip, backupKey);
+      lib.decryptFile(staged, roundTrip, backupKey);
       verify(roundTrip, "Kopia zaszyfrowana");
     } else {
-      // Bez szyfrowania `VACUUM INTO` pisze wprost do pliku docelowego — snapshot jest
-      // już kompletną bazą, więc nie ma czego kopiować ani czym ryzykować utraty WAL-a.
-      outputPath = path.join(targetDir, `${baseName}.db`);
-      writeSnapshot(outputPath);
-      try {
-        verify(outputPath, "Snapshot");
-      } catch (error) {
-        // Nieudana kopia nie może zostać w katalogu — wyglądałaby jak poprawna.
-        fs.rmSync(outputPath, { force: true });
-        throw error;
-      }
+      fs.copyFileSync(rawPath, staged, fs.constants.COPYFILE_EXCL);
+      verify(staged, "Snapshot do publikacji");
       lib.info("USERBASE_BACKUP_KEY nie ustawiony — kopia bez szyfrowania pliku");
     }
+    let outputPath;
+    for (;;) {
+      const name = lib.uniqueBase(targetDir, baseName, [".db", ".db.enc"]);
+      outputPath = path.join(targetDir, name + extension);
+      try {
+        fs.linkSync(staged, outputPath);
+        break;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+    }
+    if (backupKey) lib.ok(`Zaszyfrowano AES-256-GCM: ${outputPath}`);
 
     // Retencja: zostaw N najnowszych. Sortowanie po znaczniku czasu rosnąco,
     // a przy remisie po numerze sufiksu (`-2` przed `-10`).
@@ -126,7 +121,11 @@ async function backup(targetDir) {
     const size = fs.statSync(outputPath).size;
     console.log(`\nGotowe: ${outputPath} (${(size / 1024).toFixed(0)} kB)\n`);
   } finally {
-    fs.rmSync(workDir, { recursive: true, force: true });
+    try {
+      if (publishDir) fs.rmSync(publishDir, { recursive: true, force: true });
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
   }
 }
 

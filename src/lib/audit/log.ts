@@ -5,6 +5,7 @@
  * wpisu w środku łańcucha jest wykrywalne przez /api/audit/verify.
  */
 import type { Db } from "@/db";
+import { ACTION_LABELS } from "./labels";
 import { computeEntryHash, GENESIS_HASH, verifyChain, type StoredAuditRow } from "./chain";
 
 export type AuditActor = {
@@ -109,21 +110,64 @@ export function appendAudit(db: Db, input: AuditInput): number {
   return seq;
 }
 
-export function readAuditRange(
-  db: Db,
-  filter: { from?: number; to?: number; actorId?: number; action?: string; entityType?: string; entityId?: number; limit?: number; offset?: number } = {},
-): StoredAuditRow[] {
+export type AuditFilter = {
+  from?: number;
+  to?: number;
+  actorId?: number;
+  action?: string;
+  entityType?: string;
+  entityId?: number;
+  q?: string;
+};
+
+/** Wspólna walidacja filtrów listy i eksportu, aby obejmowały ten sam zakres. */
+export function parseAuditParams(params: URLSearchParams): AuditFilter & { limit: number; offset: number } {
+  const integer = (name: string, fallback: number | undefined, min: number, max = Number.MAX_SAFE_INTEGER) => {
+    const raw = params.get(name);
+    if (raw === null) return fallback;
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`Nieprawidłowy parametr ${name}`);
+    }
+    return value;
+  };
+  const date = (name: string) => {
+    const raw = params.get(name);
+    if (raw === null) return undefined;
+    const value = Date.parse(raw);
+    if (!Number.isFinite(value)) throw new Error(`Nieprawidłowy parametr ${name}`);
+    return value;
+  };
+  const from = date("from");
+  const to = date("to");
+  if (from !== undefined && to !== undefined && from > to) {
+    throw new Error("Nieprawidłowy zakres dat: Od musi poprzedzać Do");
+  }
+  return {
+    from,
+    to,
+    actorId: integer("actor", undefined, 1),
+    action: params.get("action") || undefined,
+    entityType: params.get("entityType") || undefined,
+    entityId: integer("entityId", undefined, 1),
+    q: params.get("q")?.trim() || undefined,
+    limit: integer("limit", 100, 1, 1000)!,
+    offset: integer("offset", 0, 0)!,
+  };
+}
+
+function auditWhere(db: Db, filter: AuditFilter): { where: string; params: unknown[] } {
   const clauses: string[] = [];
   const params: unknown[] = [];
-  if (filter.from) {
+  if (filter.from !== undefined) {
     clauses.push("at >= ?");
     params.push(filter.from);
   }
-  if (filter.to) {
+  if (filter.to !== undefined) {
     clauses.push("at <= ?");
     params.push(filter.to);
   }
-  if (filter.actorId) {
+  if (filter.actorId !== undefined) {
     clauses.push("actor_user_id = ?");
     params.push(filter.actorId);
   }
@@ -135,12 +179,34 @@ export function readAuditRange(
     clauses.push("entity_type = ?");
     params.push(filter.entityType);
   }
-  if (filter.entityId) {
+  if (filter.entityId !== undefined) {
     clauses.push("entity_id = ?");
     params.push(filter.entityId);
   }
-  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-  const limit = Math.min(filter.limit ?? 100, 1000);
+  if (filter.q?.trim()) {
+    // SQLite lower() obsługuje tylko ASCII. JS zachowuje polskie znaki i znaczenie
+    // dotychczasowego filtra UI (opis + osoba + polska etykieta, literalne podciągi).
+    db.function("audit_search_text", { deterministic: true }, (summary: string, name: string | null, action: string) =>
+      `${summary} ${name ?? ""} ${(ACTION_LABELS as Record<string, string>)[action] ?? action}`.toLowerCase(),
+    );
+    clauses.push("instr(audit_search_text(summary, actor_name, action), ?) > 0");
+    params.push(filter.q.trim().toLowerCase());
+  }
+  return { where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "", params };
+}
+
+export function countAuditRange(db: Db, filter: AuditFilter = {}): number {
+  const { where, params } = auditWhere(db, filter);
+  return (db.prepare(`SELECT COUNT(*) AS count FROM audit_events ${where}`).get(...params) as { count: number }).count;
+}
+
+export function readAuditRange(
+  db: Db,
+  filter: AuditFilter & { limit?: number | null; offset?: number } = {},
+): StoredAuditRow[] {
+  const { where, params } = auditWhere(db, filter);
+  // null oznacza pełny zakres eksportu, bez limitu stron listy.
+  const limit = filter.limit === null ? -1 : Math.min(filter.limit ?? 100, 1000);
   const offset = filter.offset ?? 0;
   return db
     .prepare(`SELECT * FROM audit_events ${where} ORDER BY seq DESC LIMIT ? OFFSET ?`)

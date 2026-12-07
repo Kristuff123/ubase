@@ -1,3 +1,4 @@
+import ExcelJS from "exceljs";
 import { expect, test } from "./fixtures";
 import { login, buildXlsx, unique } from "./helpers";
 
@@ -16,7 +17,7 @@ test.describe("import", () => {
   async function upload(page: import("@playwright/test").Page, buffer: Buffer, name = "lista.xlsx") {
     await page.locator('input[type="file"]').setInputFiles({
       name,
-      mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      mimeType: name.endsWith(".csv") ? "text/csv" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       buffer,
     });
     await expect(page.getByRole("heading", { name: "Dopasuj kolumny" })).toBeVisible({ timeout: 20_000 });
@@ -148,10 +149,44 @@ test.describe("import", () => {
     await expect(page.getByRole("button", { name: /Zaimportuj 0 osób/ })).toBeDisabled();
   });
 
-  test("odrzuca plik inny niż .xlsx", async ({ page }) => {
+  test("CSV z BOM i duplikatem przechodzi przez istniejący kreator", async ({ page }) => {
+    const lastName = unique("Csv");
+    const buffer = Buffer.from(`\uFEFFImię;Nazwisko;Sklep;Stanowisko\r\nAnna;${lastName};BISTRO;"kierownik;\nzmiana A"\r\nAnna;${lastName};BISTRO;duplikat\r\n`);
+    await upload(page, buffer, "lista.csv");
+    await page.getByRole("button", { name: "Pokaż podgląd" }).click();
+    await expect(page.locator("tbody tr .ub-chip").filter({ hasText: /^duplikat$/ })).toHaveCount(1);
+    await page.getByRole("button", { name: "Zaimportuj 1 osób", exact: true }).click();
+    await expect(page.getByText(/Dodano 1 osobę, pominięto 1/)).toBeVisible();
+  });
+
+  test("wybór arkusza jest świadomy i zostaje zachowany przy odświeżeniu podglądu", async ({ page }) => {
+    const lastName = unique("Arkusz");
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet("Instrukcja").addRow(["Tego nie importuj"]);
+    workbook.addWorksheet("Załoga").addRows([["Imię", "Nazwisko", "Sklep"], ["Irena", lastName, unique("Nowy sklep")]]);
     await page.locator('input[type="file"]').setInputFiles({
-      name: "lista.csv",
-      mimeType: "text/csv",
+      name: "arkusze.xlsx",
+      mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      buffer: Buffer.from(await workbook.xlsx.writeBuffer()),
+    });
+    const sheetSelect = page.getByLabel("Arkusz do importu");
+    await expect(sheetSelect).toBeVisible();
+    await expect(page.getByRole("button", { name: "Wczytaj arkusz", exact: true })).toBeDisabled();
+    await sheetSelect.selectOption({ label: "Załoga" });
+    await page.getByRole("button", { name: "Wczytaj arkusz", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Dopasuj kolumny" })).toBeVisible();
+    await page.getByRole("button", { name: "Pokaż podgląd" }).click();
+    await page.getByLabel("Utwórz brakujące jednostki jako sklepy").check();
+    await expect(page.getByRole("cell", { name: `Irena ${lastName}`, exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Zaimportuj 1 osób", exact: true })).toBeEnabled();
+    await page.getByRole("button", { name: "Zaimportuj 1 osób", exact: true }).click();
+    await expect(page.getByText(/Dodano 1 osobę, pominięto 0/)).toBeVisible();
+  });
+
+  test("odrzuca plik inny niż .xlsx lub .csv", async ({ page }) => {
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "lista.xls",
+      mimeType: "application/vnd.ms-excel",
       buffer: Buffer.from("Imie;Nazwisko\nJan;Kowalski\n"),
     });
     await expect(page.getByText(/Dozwolone są wyłącznie pliki .xlsx/)).toBeVisible();

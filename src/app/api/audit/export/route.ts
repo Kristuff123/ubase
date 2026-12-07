@@ -1,6 +1,6 @@
 /** GET /api/audit/export — eksport logu do CSV (dla audytora). */
 import { requireUser } from "@/lib/auth/context";
-import { appendAudit, readAuditRange } from "@/lib/audit/log";
+import { appendAudit, parseAuditParams, readAuditRange } from "@/lib/audit/log";
 import { formatDateTime } from "@/lib/utils";
 import { handleApiError } from "@/lib/api";
 
@@ -17,10 +17,9 @@ export async function GET(request: Request) {
     const ctx = await requireUser();
     const url = new URL(request.url);
     const rows = readAuditRange(ctx.db, {
-      from: url.searchParams.get("from") ? Date.parse(url.searchParams.get("from")!) : undefined,
-      to: url.searchParams.get("to") ? Date.parse(url.searchParams.get("to")!) : undefined,
-      action: url.searchParams.get("action") ?? undefined,
-      limit: 1000,
+      ...parseAuditParams(url.searchParams),
+      limit: null,
+      offset: 0,
     });
 
     appendAudit(ctx.db, {

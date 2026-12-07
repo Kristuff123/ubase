@@ -4,14 +4,15 @@
  * Widok audytu: lista zdarzeń z filtrami, weryfikacja integralności łańcucha
  * (SHA-256 prev_hash + payload) i eksport CSV.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import type { AuditEventView } from "@/lib/domain/types";
 import { ApiError, api } from "@/lib/client";
 import { formatDateTime } from "@/lib/utils";
 import { toast } from "@/components/toast";
 import { ACTION_LABELS } from "@/lib/audit/labels";
 
-type AuditResponse = { events: AuditEventView[]; actions: { action: string; count: number }[] };
+const PAGE_SIZE = 200;
+type AuditResponse = { events: AuditEventView[]; actions: { action: string; count: number }[]; total: number };
 
 function actionLabel(action: string): string {
   // Etykiety są kompletne dla każdej akcji z unii `AuditAction` (pilnuje tego
@@ -38,34 +39,47 @@ export function AuditView() {
   const [verify, setVerify] = useState<{ valid: boolean; checked: number; brokenAt: number | null } | null>(null);
   const [verifying, setVerifying] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({ limit: "200" });
-      if (actionFilter) params.set("action", actionFilter);
-      if (from) params.set("from", new Date(`${from}T00:00:00`).toISOString());
-      if (to) params.set("to", new Date(`${to}T23:59:59`).toISOString());
-      const data = await api<AuditResponse>(`/api/audit?${params.toString()}`);
-      setEvents(data.events);
-      setActions(data.actions);
-    } catch (error) {
-      toast(error instanceof ApiError ? error.message : "Nie udało się wczytać audytu", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [actionFilter, from, to]);
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [reload, setReload] = useState(0);
+  const params = new URLSearchParams();
+  if (actionFilter) params.set("action", actionFilter);
+  if (query.trim()) params.set("q", query.trim());
+  if (from) params.set("from", new Date(`${from}T00:00:00`).toISOString());
+  if (to) params.set("to", new Date(`${to}T23:59:59.999`).toISOString());
+  const filterParams = params.toString();
 
   useEffect(() => {
+    const controller = new AbortController();
+    const load = async () => {
+      setLoading(true);
+      setExpanded(null);
+      try {
+        const pageParams = new URLSearchParams(filterParams);
+        pageParams.set("limit", String(PAGE_SIZE));
+        pageParams.set("offset", String(offset));
+        const data = await api<AuditResponse>(`/api/audit?${pageParams}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setEvents(data.events);
+        setActions(data.actions);
+        setTotal(data.total);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setEvents([]);
+        setTotal(0);
+        toast(error instanceof ApiError ? error.message : "Nie udało się wczytać audytu", "error");
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    };
     void load();
-  }, [load]);
+    return () => controller.abort();
+  }, [filterParams, offset, reload]);
 
-  const filtered = query.trim()
-    ? events.filter((event) =>
-        `${event.summary} ${event.actorName ?? ""} ${actionLabel(event.action)}`
-          .toLowerCase()
-          .includes(query.trim().toLowerCase()),
-      )
-    : events;
+  const changeFilter = (setValue: (value: string) => void, value: string) => {
+    setValue(value);
+    setOffset(0);
+  };
 
   const runVerify = async () => {
     setVerifying(true);
@@ -74,7 +88,7 @@ export function AuditView() {
       setVerify(result);
       if (result.valid) toast(`Łańcuch poprawny — sprawdzono ${result.checked} wpisów`);
       else toast(`Łańcuch USZKODZONY na wpisie ${result.brokenAt}`, "error");
-      void load();
+      setReload((value) => value + 1);
     } catch (error) {
       toast(error instanceof ApiError ? error.message : "Weryfikacja nie powiodła się", "error");
     } finally {
@@ -95,7 +109,7 @@ export function AuditView() {
           <button type="button" onClick={runVerify} disabled={verifying} className="ub-btn ub-btn-secondary">
             {verifying ? "Weryfikacja…" : "Sprawdź integralność"}
           </button>
-          <a href="/api/audit/export" className="ub-btn ub-btn-primary">
+          <a href={`/api/audit/export${filterParams ? `?${filterParams}` : ""}`} className="ub-btn ub-btn-primary">
             Eksport CSV
           </a>
         </div>
@@ -118,12 +132,12 @@ export function AuditView() {
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <input
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => changeFilter(setQuery, event.target.value)}
           placeholder="Filtruj po treści, osobie…"
           className="ub-input min-w-[200px] flex-1"
           aria-label="Filtruj zdarzenia"
         />
-        <select value={actionFilter} onChange={(event) => setActionFilter(event.target.value)} className="ub-input w-auto">
+        <select value={actionFilter} onChange={(event) => changeFilter(setActionFilter, event.target.value)} className="ub-input w-auto">
           <option value="">Wszystkie akcje ({actions.reduce((sum, item) => sum + item.count, 0)})</option>
           {actions.map((item) => (
             <option key={item.action} value={item.action}>
@@ -133,11 +147,11 @@ export function AuditView() {
         </select>
         <label className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ub-text-dim)]">
           Od
-          <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} className="ub-input w-auto" aria-label="Od" />
+          <input type="date" value={from} onChange={(event) => changeFilter(setFrom, event.target.value)} className="ub-input w-auto" aria-label="Od" />
         </label>
         <label className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ub-text-dim)]">
           Do
-          <input type="date" value={to} onChange={(event) => setTo(event.target.value)} className="ub-input w-auto" aria-label="Do" />
+          <input type="date" value={to} onChange={(event) => changeFilter(setTo, event.target.value)} className="ub-input w-auto" aria-label="Do" />
         </label>
       </div>
 
@@ -160,22 +174,44 @@ export function AuditView() {
                 </td>
               </tr>
             )}
-            {!loading && filtered.length === 0 && (
+            {!loading && events.length === 0 && (
               <tr>
                 <td colSpan={5} className="px-4 py-10 text-center text-[12.5px] text-[var(--ub-text-dim)]">
                   Brak zdarzeń dla tych filtrów.
                 </td>
               </tr>
             )}
-            {filtered.map((event) => (
+            {events.map((event) => (
               <FragmentRow key={event.seq} event={event} expanded={expanded === event.seq} onToggle={() => setExpanded(expanded === event.seq ? null : event.seq)} />
             ))}
           </tbody>
         </table>
       </div>
-      <p className="mt-3 text-[11px] text-[var(--ub-text-dim)]">
-        Pokazano {filtered.length} z {events.length} wczytanych zdarzeń (limit 200 na stronę).
-      </p>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ub-text-dim)]">
+        <p>
+          {total === 0
+            ? "Brak zdarzeń dla tych filtrów."
+            : `Pokazano ${offset + 1}–${Math.min(offset + events.length, total)} z ${total} zdarzeń.`}
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            disabled={loading || offset === 0}
+            className="ub-btn ub-btn-secondary"
+          >
+            Poprzednia
+          </button>
+          <button
+            type="button"
+            onClick={() => setOffset(offset + PAGE_SIZE)}
+            disabled={loading || offset + PAGE_SIZE >= total}
+            className="ub-btn ub-btn-secondary"
+          >
+            Następna
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

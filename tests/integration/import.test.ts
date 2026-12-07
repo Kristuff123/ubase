@@ -10,6 +10,7 @@ import type { Db } from "@/db";
 import {
   commitImport,
   parseWorkbook,
+  parseCsv,
   previewImport,
   suggestMapping,
   type ParsedSheet,
@@ -68,10 +69,73 @@ describe("parsowanie skoroszytu", () => {
     expect(sheet.rows[0].Data).toBe("2021-03-04");
   });
 
+  it("zwraca listę arkuszy i czyta dane dopiero po świadomym wyborze", async () => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet("Instrukcja").addRow(["Nie importuj"]);
+    const selected = workbook.addWorksheet("Załoga");
+    selected.addRows([["Imię", "Nazwisko"], ["Anna", "Nowak"]]);
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+    const discovery = await parseWorkbook(buffer);
+    expect(discovery.sheetNames).toEqual(["Instrukcja", "Załoga"]);
+    expect(discovery.rows).toEqual([]);
+    const sheet = await parseWorkbook(buffer, "Załoga");
+    expect(sheet.sheetName).toBe("Załoga");
+    expect(sheet.rows).toEqual([{ Imię: "Anna", Nazwisko: "Nowak" }]);
+    await expect(parseWorkbook(buffer, "Brak")).rejects.toThrow(/arkusz/i);
+  });
+
+  it("zachowuje puste i powtarzające się nagłówki oraz numery pominiętych wierszy", async () => {
+    const buffer = await xlsx([
+      ["Imię", null, "Imię", "Kolumna 2", "__proto__"],
+      [null, null, null, null, null],
+      ["Jan", "Kowalski", "Drugie", "Czwarte", "bezpieczne"],
+    ]);
+    const sheet = await parseWorkbook(buffer);
+    expect(sheet.columns).toEqual(["Imię", "Kolumna 2", "Imię (2)", "Kolumna 2 (2)", "__proto__"]);
+    expect(Object.values(sheet.rows[0])).toEqual(["Jan", "Kowalski", "Drugie", "Czwarte", "bezpieczne"]);
+    expect(previewImport(db, sheet, { mapping: {} }).rows[0].rowNumber).toBe(3);
+  });
+
+  it("odrzuca ponad 5000 wierszy zamiast obcinać dane", async () => {
+    const buffer = await xlsx([["Imię"], ...Array.from({ length: 5001 }, () => ["Jan"])]);
+    await expect(parseWorkbook(buffer)).rejects.toThrow(/5000/);
+  });
+
   it("odrzuca plik bez arkusza", async () => {
     const workbook = new ExcelJS.Workbook();
     const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
     await expect(parseWorkbook(buffer)).rejects.toThrow(/arkusza/);
+  });
+});
+
+describe("parsowanie CSV", () => {
+  it.each([",", ";"])("czyta UTF-8 BOM, separator %s, cytowane pola i zachowuje zera", (delimiter) => {
+    const sheet = parseCsv(Buffer.from(`\uFEFFImię${delimiter}Nazwisko${delimiter}Telefon${delimiter}Stanowisko\r\nJan${delimiter}Kowalski${delimiter}00123${delimiter}"kierownik, sklepu;\nzmiana ""A"""\r\n`));
+    expect(sheet.columns).toEqual(["Imię", "Nazwisko", "Telefon", "Stanowisko"]);
+    expect(sheet.rows).toEqual([{ Imię: "Jan", Nazwisko: "Kowalski", Telefon: "00123", Stanowisko: 'kierownik, sklepu;\nzmiana "A"' }]);
+  });
+
+  it.each([
+    ['Imię,Nazwisko\n"Jan,Kowalski', "niedomknięty cudzysłów"],
+    ['Imię,Nazwisko\nJa"n,Kowalski', "cudzysłów wewnątrz niecytowanego pola"],
+    ['Imię,Nazwisko\n"Jan"x,Kowalski', "tekst po zamknięciu cudzysłowu"],
+    ["Imię,Nazwisko\nJan,Kowalski,nadmiar", "nadmiarowa kolumna"],
+    ["Imię,Nazwisko\nJan", "brakująca kolumna"],
+    ["", "pusty plik"],
+    ["Imię,Nazwisko\nJan,Ko\u0000walski", "dane binarne"],
+  ])("odrzuca błędny CSV: %s (%s)", (text) => {
+    expect(() => parseCsv(Buffer.from(text))).toThrow();
+  });
+
+  it("odrzuca nieprawidłowe kodowanie UTF-8", () => {
+    expect(() => parseCsv(Buffer.from([0xff, 0xfe, 0x49, 0x00]))).toThrow(/UTF-8/);
+  });
+
+  it("egzekwuje limity wierszy, kolumn i długości komórki", () => {
+    expect(parseCsv(Buffer.from(`Imię\n${"Jan\n".repeat(5000)}`)).rows).toHaveLength(5000);
+    expect(() => parseCsv(Buffer.from(`Imię\n${"Jan\n".repeat(5001)}`))).toThrow(/5000/);
+    expect(() => parseCsv(Buffer.from(Array.from({ length: 101 }, (_, i) => `C${i}`).join(",")))).toThrow(/100/);
+    expect(() => parseCsv(Buffer.from(`Imię\n${"a".repeat(32768)}`))).toThrow(/32767/);
   });
 });
 
@@ -91,8 +155,11 @@ describe("heurystyka mapowania kolumn", () => {
     expect(suggestMapping(["Imię i nazwisko"])["Imię i nazwisko"]).toBe("fullName");
   });
 
-  it("nieznane kolumny trafiają do ignore", () => {
-    expect(suggestMapping(["Cokolwiek"])["Cokolwiek"]).toBe("ignore");
+  it("nieznane kolumny, także nazwy z prototypu obiektu, trafiają do ignore", () => {
+    const mapping = suggestMapping(["Cokolwiek", "__proto__", "constructor"]);
+    expect(Object.keys(mapping)).toEqual(["Cokolwiek", "__proto__", "constructor"]);
+    expect(mapping.Cokolwiek).toBe("ignore");
+    expect(mapping["__proto__"]).toBe("ignore");
   });
 });
 
@@ -204,6 +271,17 @@ describe("podgląd importu", () => {
     expect(preview.rows[0].status).toBe("duplicate");
   });
 
+  it("nazwa jednostki constructor nie odczytuje prototypu mapowania", () => {
+    const unit = createOrgUnit(db, { type: "sklep", name: "constructor", actor });
+    const sheet = sheetOf([{ Imie: "Jan", Nazwisko: "Kowalski", Sklep: "constructor" }], ["Imie", "Nazwisko", "Sklep"]);
+    const options = {
+      mapping: { Imie: "firstName", Nazwisko: "lastName", Sklep: "orgUnit" } as const,
+      unitResolution: { Inna: unit.id },
+    };
+    expect(previewImport(db, sheet, options).importable).toBe(1);
+    expect(commitImport(db, sheet, options, actor, { onlyValid: true, fileName: "nazwy.csv" }).created).toBe(1);
+  });
+
   it("flaguje nieprawidłowy e-mail", () => {
     const preview = previewImport(
       db,
@@ -246,6 +324,37 @@ describe("commit importu", () => {
     const list = listWorkers(db);
     expect(list.total).toBe(2);
     expect(list.items.every((w) => w.orgUnitName === "Bytów Kaufland")).toBe(true);
+  });
+
+  it.each([false, true])("podgląd i commit zgodnie pomijają duplikaty wewnątrz pliku (nowe jednostki: %s)", (createMissingUnits) => {
+    const unit = createMissingUnits ? null : createOrgUnit(db, { type: "sklep", name: "Centrum", actor });
+    const sheet = sheetOf([
+      { Imie: "Jan", Nazwisko: "Kowalski", Sklep: "Centrum" },
+      { Imie: "jan", Nazwisko: "KOWALSKI", Sklep: "centrum" },
+    ], ["Imie", "Nazwisko", "Sklep"]);
+    const options = {
+      mapping: { Imie: "firstName", Nazwisko: "lastName", Sklep: "orgUnit" } as const,
+      createMissingUnits,
+      unitResolution: unit ? { Centrum: unit.id, centrum: unit.id } : undefined,
+    };
+    const preview = previewImport(db, sheet, options);
+    expect(preview.importable).toBe(1);
+    expect(preview.summary.duplicate).toBe(1);
+    const result = commitImport(db, sheet, options, actor, { onlyValid: true, fileName: "duplikaty.csv" });
+    expect(result).toMatchObject({ created: preview.importable, skipped: 1 });
+    expect(listWorkers(db).total).toBe(1);
+  });
+
+  it("onlyValid=false nie zapisuje poprawnego wiersza, jeśli inny nie ma nazwiska", () => {
+    createOrgUnit(db, { type: "sklep", name: "Centrum", actor });
+    const sheet = sheetOf([
+      { Imie: "Jan", Nazwisko: "Kowalski", Sklep: "Centrum" },
+      { Imie: "Anna", Nazwisko: "", Sklep: "Centrum" },
+    ], ["Imie", "Nazwisko", "Sklep"]);
+    expect(() => commitImport(db, sheet, {
+      mapping: { Imie: "firstName", Nazwisko: "lastName", Sklep: "orgUnit" },
+    }, actor, { onlyValid: false, fileName: "bledny.csv" })).toThrow();
+    expect(listWorkers(db).total).toBe(0);
   });
 
   it("zapisuje wpis audytowy z licznikami", () => {
@@ -315,9 +424,9 @@ describe("commit importu", () => {
 });
 
 describe("API importu", () => {
-  function form(buffer: Buffer, fields: Record<string, string> = {}): Request {
+  function form(buffer: Buffer, fields: Record<string, string> = {}, fileName = "lista.xlsx"): Request {
     const data = new FormData();
-    data.set("file", new File([new Uint8Array(buffer)], "lista.xlsx"));
+    data.set("file", new File([new Uint8Array(buffer)], fileName));
     for (const [key, value] of Object.entries(fields)) data.set(key, value);
     return new Request("http://x/api/import/preview", { method: "POST", body: data });
   }
@@ -364,10 +473,73 @@ describe("API importu", () => {
     expect(res.status).toBe(403);
   });
 
-  it("odrzuca plik inny niż .xlsx", async () => {
+  it("CSV przechodzi przez mapowanie, podgląd i commit", async () => {
+    actAs(db, admin);
+    const unit = createOrgUnit(db, { type: "sklep", name: "Centrum", actor });
+    const buffer = Buffer.from("\uFEFFImię;Nazwisko;Sklep\r\nJan;Kowalski;Centrum\r\n");
+    const fields = { mapping: JSON.stringify({ Imię: "firstName", Nazwisko: "lastName", Sklep: "orgUnit" }), unitResolution: JSON.stringify({ Centrum: String(unit.id) }) };
+    const preview = await previewRoute.POST(form(buffer, fields, "lista.CSV"));
+    expect(preview.status).toBe(200);
+    expect(await readJsonBody(preview)).toMatchObject({ preview: { importable: 1 } });
+    const commit = await commitRoute.POST(form(buffer, fields, "lista.CSV"));
+    expect(commit.status).toBe(200);
+    expect(await readJsonBody(commit)).toMatchObject({ result: { created: 1, skipped: 0 } });
+  });
+
+  it("wiele arkuszy wymaga wyboru i zapisuje tylko wskazany arkusz", async () => {
+    actAs(db, admin);
+    createOrgUnit(db, { type: "sklep", name: "Centrum", actor });
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet("Instrukcja").addRow(["Nie importuj"]);
+    workbook.addWorksheet("Załoga").addRows([["Imię", "Nazwisko", "Sklep"], ["Anna", "Nowak", "Centrum"]]);
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+    const discovery = await previewRoute.POST(form(buffer));
+    expect(discovery.status).toBe(200);
+    expect(await readJsonBody(discovery)).toMatchObject({ phase: "sheets", sheetNames: ["Instrukcja", "Załoga"] });
+    expect((await commitRoute.POST(form(buffer))).status).toBe(400);
+    const fields = { sheetName: "Załoga", mapping: JSON.stringify({ Imię: "firstName", Nazwisko: "lastName", Sklep: "orgUnit" }) };
+    const preview = await previewRoute.POST(form(buffer, fields));
+    expect(await readJsonBody(preview)).toMatchObject({ sheet: { name: "Załoga" }, preview: { importable: 1 } });
+    expect((await commitRoute.POST(form(buffer, fields))).status).toBe(200);
+    expect(listWorkers(db).items.map((worker) => worker.firstName)).toEqual(["Anna"]);
+    for (const route of [previewRoute, commitRoute]) {
+      expect((await route.POST(form(buffer, { ...fields, sheetName: "Nieistniejący" }))).status).toBe(400);
+    }
+  });
+
+  it.each([
+    ["mapping", "{"],
+    ["mapping", "[]"],
+    ["mapping", '{"Imię":"nieznane"}'],
+    ["mapping", '{"Brak":"firstName"}'],
+    ["mapping", '{"Imię":"firstName","Nazwisko":"firstName"}'],
+    ["unitResolution", "{"],
+    ["unitResolution", '{"X":999999}'],
+    ["unitResolution", '{"X":-1}'],
+  ])("zwraca 400 dla błędnej opcji %s=%s w obu fazach", async (key, value) => {
+    actAs(db, admin);
+    const buffer = await xlsx([["Imię", "Nazwisko"], ["Jan", "Kowalski"]]);
+    for (const route of [previewRoute, commitRoute]) {
+      expect((await route.POST(form(buffer, { [key]: value }))).status).toBe(400);
+    }
+    expect(listWorkers(db).total).toBe(0);
+  });
+
+  it("uszkodzone i puste pliki zwracają 400 zamiast 500", async () => {
+    actAs(db, admin);
+    const emptyWorkbook = new ExcelJS.Workbook();
+    const empty = Buffer.from(await emptyWorkbook.xlsx.writeBuffer());
+    for (const [buffer, name] of [[Buffer.from("nie jest Excelem"), "uszkodzony.xlsx"], [empty, "pusty.xlsx"], [Buffer.from('Imię,Nazwisko\n"Jan'), "bledny.csv"], [Buffer.alloc(0), "pusty.csv"]] as const) {
+      for (const route of [previewRoute, commitRoute]) {
+        expect((await route.POST(form(buffer, {}, name))).status).toBe(400);
+      }
+    }
+  });
+
+  it("odrzuca plik inny niż .xlsx lub .csv", async () => {
     actAs(db, admin);
     const data = new FormData();
-    data.set("file", new File([new Uint8Array(Buffer.from("a,b"))], "lista.csv"));
+    data.set("file", new File([new Uint8Array(Buffer.from("a,b"))], "lista.xls"));
     const res = await previewRoute.POST(new Request("http://x/api/import/preview", { method: "POST", body: data }));
     expect(res.status).toBe(400);
     expect((await readJsonBody(res)).error).toContain(".xlsx");

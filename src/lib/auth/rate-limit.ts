@@ -1,50 +1,62 @@
 /**
- * Rate limiting w pamięci procesu (wystarcza przy jednym kontenerze i 5 użytkownikach).
- * Klucz: akcja + identyfikator (IP lub login). Okno przesuwne z prostym licznikiem.
+ * Trwałe limity prób we wspólnej bazie SQLite. Okno liczymy od pierwszej próby.
+ * Hash klucza ogranicza utrwalanie jawnych loginów i adresów IP.
  */
+import { createHash } from "node:crypto";
+import type { Db } from "@/db";
 
-type Bucket = { count: number; resetAt: number };
-
-const buckets = new Map<string, Bucket>();
+type Bucket = { count: number; reset_at: number };
 
 export type RateLimitResult = { allowed: boolean; remaining: number; retryAfterSeconds: number };
 
+function keyHash(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
+
 export function rateLimit(
+  db: Db,
   key: string,
   limit: number,
   windowMs: number,
   nowMs = Date.now(),
 ): RateLimitResult {
-  const existing = buckets.get(key);
-  if (!existing || existing.resetAt <= nowMs) {
-    buckets.set(key, { count: 1, resetAt: nowMs + windowMs });
-    return { allowed: true, remaining: limit - 1, retryAfterSeconds: 0 };
+  if (
+    !Number.isSafeInteger(limit) || limit < 1 || limit >= Number.MAX_SAFE_INTEGER ||
+    !Number.isSafeInteger(windowMs) || windowMs < 1 ||
+    !Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isSafeInteger(nowMs + windowMs)
+  ) {
+    throw new RangeError("Nieprawidłowe parametry limitu prób");
   }
-  existing.count += 1;
-  if (existing.count > limit) {
-    return {
-      allowed: false,
-      remaining: 0,
-      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - nowMs) / 1000)),
-    };
-  }
-  return { allowed: true, remaining: limit - existing.count, retryAfterSeconds: 0 };
+
+  // Blokada zapisu obejmuje sprzątanie i zwiększenie licznika także między procesami.
+  const bucket = db.transaction(() => {
+    pruneRateLimits(db, nowMs);
+    return db.prepare(
+      `INSERT INTO rate_limit_buckets (key_hash, count, reset_at) VALUES (?, 1, ?)
+       ON CONFLICT(key_hash) DO UPDATE SET count = MIN(rate_limit_buckets.count + 1, ?)
+       RETURNING count, reset_at`,
+    ).get(keyHash(key), nowMs + windowMs, limit + 1) as Bucket;
+  }).immediate();
+
+  const allowed = bucket.count <= limit;
+  return {
+    allowed,
+    remaining: Math.max(0, limit - bucket.count),
+    retryAfterSeconds: allowed ? 0 : Math.max(1, Math.ceil((bucket.reset_at - nowMs) / 1000)),
+  };
 }
 
-export function resetRateLimit(key: string): void {
-  buckets.delete(key);
+export function resetRateLimit(db: Db, key: string): void {
+  db.prepare("DELETE FROM rate_limit_buckets WHERE key_hash = ?").run(keyHash(key));
 }
 
-/** Testy: czyszczenie stanu między przypadkami. */
-export function clearRateLimits(): void {
-  buckets.clear();
+/** Testy: czyszczenie stanu wyłącznie we wskazanej bazie. */
+export function clearRateLimits(db: Db): void {
+  db.prepare("DELETE FROM rate_limit_buckets").run();
 }
 
-/** Okresowe czyszczenie wygasłych wpisów, żeby mapa nie rosła. */
-export function pruneRateLimits(nowMs = Date.now()): void {
-  for (const [key, bucket] of buckets) {
-    if (bucket.resetAt <= nowMs) buckets.delete(key);
-  }
+export function pruneRateLimits(db: Db, nowMs = Date.now()): void {
+  db.prepare("DELETE FROM rate_limit_buckets WHERE reset_at <= ?").run(nowMs);
 }
 
 export const LIMITS = {

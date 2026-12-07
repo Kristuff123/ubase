@@ -1,5 +1,5 @@
 /**
- * Import z Excela — lista użytkowników (v1).
+ * Import z Excela i CSV — lista pracowników.
  *
  * Kreator: podgląd z mapowaniem kolumn → walidacja wierszy → import w transakcji.
  * Jednostki organizacyjne nie są tworzone po cichu: nieznane nazwy trafiają do
@@ -31,40 +31,165 @@ export type ImportMapping = Record<string, ImportColumnKey>;
 export type ParsedSheet = {
   columns: string[];
   rows: Record<string, string>[];
+  rowNumbers?: number[];
+  sheetNames?: string[];
+  sheetName?: string;
 };
 
-/** Wczytuje pierwszy arkusz pliku .xlsx jako tekst. */
-export async function parseWorkbook(buffer: Buffer): Promise<ParsedSheet> {
+const MAX_ROWS = 5000;
+const MAX_COLUMNS = 100;
+const MAX_CELL_LENGTH = 32767;
+
+export class ImportValidationError extends Error {}
+
+function checkCell(text: string): string {
+  if (text.length > MAX_CELL_LENGTH) {
+    throw new ImportValidationError(`Komórka przekracza limit ${MAX_CELL_LENGTH} znaków`);
+  }
+  return text.trim();
+}
+
+/** Każda kolumna ma osobny klucz; identyczny nagłówek nie nadpisuje danych. */
+function uniqueColumns(headers: string[]): string[] {
+  if (!headers.length) throw new ImportValidationError("Brak kolumn w pliku");
+  if (headers.length > MAX_COLUMNS) throw new ImportValidationError(`Limit kolumn wynosi ${MAX_COLUMNS}`);
+  const used = new Set<string>();
+  return headers.map((header, index) => {
+    const base = checkCell(header) || `Kolumna ${index + 1}`;
+    let name = base;
+    let suffix = 2;
+    while (used.has(name)) name = `${base} (${suffix++})`;
+    used.add(name);
+    return name;
+  });
+}
+
+/** Wiele arkuszy wymaga jawnego wyboru; pierwszy odczyt zwraca ich nazwy. */
+export async function parseWorkbook(buffer: Buffer, sheetName?: string): Promise<ParsedSheet> {
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
-  const sheet = workbook.worksheets[0];
-  if (!sheet) throw new Error("Plik nie zawiera żadnego arkusza");
+  try {
+    await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
+  } catch {
+    throw new ImportValidationError("Nieprawidłowy lub uszkodzony plik .xlsx");
+  }
+  const sheetNames = workbook.worksheets.map((sheet) => sheet.name);
+  if (!sheetNames.length) throw new ImportValidationError("Plik nie zawiera żadnego arkusza");
+  if (!sheetName && sheetNames.length > 1) return { columns: [], rows: [], sheetNames };
+  const sheet = sheetName ? workbook.worksheets.find((item) => item.name === sheetName) : workbook.worksheets[0];
+  if (!sheet) throw new ImportValidationError("Wybrany arkusz nie istnieje w pliku");
+  if (sheet.rowCount > MAX_ROWS + 1) throw new ImportValidationError(`Limit danych wynosi ${MAX_ROWS} wierszy`);
+  if (sheet.columnCount > MAX_COLUMNS) throw new ImportValidationError(`Limit kolumn wynosi ${MAX_COLUMNS}`);
 
   const headerRow = sheet.getRow(1);
-  const columns: string[] = [];
-  headerRow.eachCell({ includeEmpty: false }, (cell, colNumber) => {
-    const value = cellText(cell.value);
-    columns[colNumber - 1] = value || `Kolumna ${colNumber}`;
-  });
-
-  // Usuwamy puste nagłówki na końcu.
-  while (columns.length && !columns[columns.length - 1]) columns.pop();
-
+  const columns = uniqueColumns(Array.from({ length: sheet.columnCount }, (_, index) => cellText(headerRow.getCell(index + 1).value)));
   const rows: Record<string, string>[] = [];
-  const maxRow = Math.min(sheet.rowCount, 5001); // limit bezpieczeństwa
-  for (let rowNumber = 2; rowNumber <= maxRow; rowNumber += 1) {
+  const rowNumbers: number[] = [];
+  for (let rowNumber = 2; rowNumber <= sheet.rowCount; rowNumber += 1) {
     const row = sheet.getRow(rowNumber);
-    const record: Record<string, string> = {};
-    let hasValue = false;
-    columns.forEach((name, index) => {
-      const text = cellText(row.getCell(index + 1).value).trim();
-      record[name] = text;
-      if (text) hasValue = true;
-    });
-    if (hasValue) rows.push(record);
+    const entries = columns.map((column, index) => [column, checkCell(cellText(row.getCell(index + 1).value))] as const);
+    if (entries.some(([, value]) => value)) {
+      rows.push(Object.fromEntries(entries));
+      rowNumbers.push(rowNumber);
+    }
   }
+  return { columns, rows, rowNumbers, sheetNames, sheetName: sheet.name };
+}
 
-  return { columns, rows };
+/** Wykrywa separator tylko w nagłówku, poza cytowanymi polami. */
+function csvDelimiter(text: string): string {
+  let quoted = false;
+  let commas = 0;
+  let semicolons = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '"') {
+      if (quoted && text[index + 1] === '"') index += 1;
+      else quoted = !quoted;
+    } else if (!quoted) {
+      if (char === "\r" || char === "\n") break;
+      if (char === ",") commas += 1;
+      if (char === ";") semicolons += 1;
+    }
+  }
+  return semicolons > commas ? ";" : ",";
+}
+
+/**
+ * Rygorystyczny CSV: bez konwersji telefonów na liczby i bez obcinania danych.
+ * Własny mały automat pozwala odrzucić przekroczenie limitu już podczas odczytu;
+ * czytnik CSV w używanym ExcelJS najpierw buduje cały arkusz w pamięci.
+ */
+export function parseCsv(buffer: Buffer): ParsedSheet {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    throw new ImportValidationError("Plik CSV musi mieć kodowanie UTF-8");
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
+    throw new ImportValidationError("Nieprawidłowe znaki sterujące w pliku CSV");
+  }
+  if (!text.trim()) throw new ImportValidationError("Brak danych w pliku CSV");
+  const delimiter = csvDelimiter(text);
+  let state: "start" | "plain" | "quoted" | "closed" = "start";
+  let field = "";
+  let record: string[] = [];
+  let columns: string[] | undefined;
+  let recordCount = 0;
+  let line = 1;
+  let recordLine = 1;
+  const rows: Record<string, string>[] = [];
+  const rowNumbers: number[] = [];
+  const invalid = () => new ImportValidationError(`Nieprawidłowy format CSV, wiersz ${line}`);
+  const finishField = () => {
+    record.push(checkCell(field));
+    if (record.length > MAX_COLUMNS) throw new ImportValidationError(`Limit kolumn wynosi ${MAX_COLUMNS}`);
+    field = "";
+    state = "start";
+  };
+  const finishRecord = () => {
+    finishField();
+    recordCount += 1;
+    if (recordCount > MAX_ROWS + 1) throw new ImportValidationError(`Limit danych wynosi ${MAX_ROWS} wierszy`);
+    if (!columns) columns = uniqueColumns(record);
+    else if (record.length !== 1 || record[0] !== "") {
+      if (record.length !== columns.length) throw new ImportValidationError(`Wiersz ${recordLine}: liczba pól CSV różni się od nagłówka`);
+      if (record.some(Boolean)) {
+        rows.push(Object.fromEntries(columns.map((column, index) => [column, record[index]])));
+        rowNumbers.push(recordLine);
+      }
+    }
+    record = [];
+  };
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (state === "quoted") {
+      if (char === '"') {
+        if (text[index + 1] === '"') { field += '"'; index += 1; }
+        else state = "closed";
+      } else {
+        field += char;
+        if (char === "\n" || (char === "\r" && text[index + 1] !== "\n")) line += 1;
+      }
+    } else if (char === delimiter) finishField();
+    else if (char === "\r" || char === "\n") {
+      finishRecord();
+      if (char === "\r" && text[index + 1] === "\n") index += 1;
+      line += 1;
+      recordLine = line;
+    } else if (char === '"' && state === "start") state = "quoted";
+    else {
+      if (char === '"' || state === "closed") throw invalid();
+      state = "plain";
+      field += char;
+    }
+    if (field.length > MAX_CELL_LENGTH) throw new ImportValidationError(`Komórka przekracza limit ${MAX_CELL_LENGTH} znaków`);
+  }
+  if (state === "quoted") throw invalid();
+  if (field || record.length || state === "closed") finishRecord();
+  if (!columns) throw new ImportValidationError("Brak nagłówków w pliku CSV");
+  return { columns, rows, rowNumbers };
 }
 
 function cellText(value: ExcelJS.CellValue): string {
@@ -84,7 +209,7 @@ function cellText(value: ExcelJS.CellValue): string {
 
 /** Heurystyka: dopasowanie nagłówków do pól na podstawie nazw. */
 export function suggestMapping(columns: string[]): ImportMapping {
-  const mapping: ImportMapping = {};
+  const mapping: ImportMapping = Object.fromEntries(columns.map((column) => [column, "ignore"]));
   for (const column of columns) {
     const normalized = foldDiacritics(column);
     if (/^(imie|imię)$|^first.?name$/.test(normalized)) mapping[column] = "firstName";
@@ -119,8 +244,23 @@ export type ImportOptions = {
 export function previewImport(db: Db, sheet: ParsedSheet, options: ImportOptions): ImportPreview {
   const units = listOrgUnits(db);
   const unitByName = new Map<string, number>();
+  const unitIds = new Set(units.map((unit) => unit.id));
   for (const unit of units) unitByName.set(foldDiacritics(unit.name), unit.id);
+  for (const id of Object.values(options.unitResolution ?? {})) {
+    if (!unitIds.has(id)) throw new ImportValidationError("Wybrana jednostka nie istnieje");
+  }
+  const mappedFields = new Set<ImportColumnKey>();
+  for (const [column, key] of Object.entries(options.mapping)) {
+    if (!sheet.columns.includes(column) || !IMPORT_COLUMNS.some((item) => item.key === key)) {
+      throw new ImportValidationError("Nieprawidłowe mapowanie kolumn");
+    }
+    if (key !== "ignore") {
+      if (mappedFields.has(key)) throw new ImportValidationError("Jedno pole może być przypisane tylko do jednej kolumny");
+      mappedFields.add(key);
+    }
+  }
 
+  const seenWorkers = new Set<string>();
   const unknownUnits = new Set<string>();
   const rows: ImportPreviewRow[] = [];
   // Wiersze, które commit faktycznie zapisze przy onlyValid=true: bez błędów
@@ -158,7 +298,8 @@ export function previewImport(db: Db, sheet: ParsedSheet, options: ImportOptions
     let orgUnitId: number | null = null;
     if (orgUnitName) {
       const folded = foldDiacritics(orgUnitName);
-      const resolved = options.unitResolution?.[orgUnitName] ?? unitByName.get(folded) ?? null;
+      const resolved = (options.unitResolution && Object.hasOwn(options.unitResolution, orgUnitName)
+        ? options.unitResolution[orgUnitName] : undefined) ?? unitByName.get(folded) ?? null;
       if (resolved) {
         orgUnitId = resolved;
       } else {
@@ -171,9 +312,18 @@ export function previewImport(db: Db, sheet: ParsedSheet, options: ImportOptions
       if (status === "ok") status = "warning";
     }
 
-    if (status !== "error" && findDuplicateWorker(db, { firstName, lastName, orgUnitId })) {
-      messages.push("Pracownik już istnieje w tej jednostce");
-      status = "duplicate";
+    const willHaveUnit = orgUnitId !== null || (orgUnitName !== null && options.createMissingUnits === true);
+    // SQLite NOCASE składa wyłącznie ASCII; zachowujemy tę samą regułę w pliku.
+    const asciiLower = (value: string) => value.replace(/[A-Z]/g, (char) => char.toLowerCase());
+    const identity = JSON.stringify([
+      asciiLower(firstName), asciiLower(lastName),
+      orgUnitId ?? (orgUnitName ? foldDiacritics(orgUnitName) : null),
+    ]);
+    if (status !== "error") {
+      if (seenWorkers.has(identity) || (orgUnitId !== null && findDuplicateWorker(db, { firstName, lastName, orgUnitId }))) {
+        messages.push("Pracownik już istnieje w tej jednostce lub powtarza się w pliku");
+        status = "duplicate";
+      } else if (willHaveUnit) seenWorkers.add(identity);
     }
 
     const email = values.email?.trim() || null;
@@ -184,13 +334,12 @@ export function previewImport(db: Db, sheet: ParsedSheet, options: ImportOptions
 
     // Liczy się to, co zrobi commit: status inny niż błąd/duplikat ORAZ jednostka
     // (rozpoznana albo do utworzenia, gdy createMissingUnits jest włączone).
-    const willHaveUnit = orgUnitId !== null || (orgUnitName !== null && options.createMissingUnits === true);
     if (status !== "error" && status !== "duplicate" && willHaveUnit) {
       importable += 1;
     }
 
     rows.push({
-      rowNumber: index + 2,
+      rowNumber: sheet.rowNumbers?.[index] ?? index + 2,
       values: raw,
       status,
       messages,
@@ -248,6 +397,9 @@ export function commitImport(
 
   const run = db.transaction(() => {
     for (const row of preview.rows) {
+      if (row.status === "error" && !flags.onlyValid) {
+        throw new ImportValidationError(`Wiersz ${row.rowNumber}: ${row.messages.join("; ")}`);
+      }
       if (row.status === "error" || row.status === "duplicate") {
         result.skipped += 1;
         if (row.status === "error") {
@@ -262,7 +414,8 @@ export function commitImport(
       let orgUnitId: number | null = null;
       if (row.normalized.orgUnitName) {
         orgUnitId =
-          options.unitResolution?.[row.normalized.orgUnitName] ??
+          (options.unitResolution && Object.hasOwn(options.unitResolution, row.normalized.orgUnitName)
+            ? options.unitResolution[row.normalized.orgUnitName] : undefined) ??
           unitByName.get(foldDiacritics(row.normalized.orgUnitName)) ??
           null;
         if (!orgUnitId && options.createMissingUnits) {
@@ -278,7 +431,7 @@ export function commitImport(
       if (!orgUnitId) {
         result.skipped += 1;
         result.errors.push({ rowNumber: row.rowNumber, message: "Nieprzypisana jednostka" });
-        if (!flags.onlyValid) throw new Error(`Wiersz ${row.rowNumber}: nieprzypisana jednostka`);
+        if (!flags.onlyValid) throw new ImportValidationError(`Wiersz ${row.rowNumber}: nieprzypisana jednostka`);
         continue;
       }
 

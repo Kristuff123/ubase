@@ -3,16 +3,17 @@
 # Trzy etapy: deps (zależności), builder (next build), runtime (serwer standalone
 # + skrypty operacyjne). Kontener działa jako użytkownik nieuprzywilejowany.
 #
-# Moduły natywne: better-sqlite3 v13 i @node-rs/argon2 dostarczają gotowe prebuildy
-# dla linux-x64/arm64 (glibc i musl), więc NIE kompilujemy ich w obrazie —
-# nie potrzebujemy python3/make/g++. Gdyby prebuild był niedostępny dla architektury,
-# build zgłosi błąd przy `npm ci` i wtedy trzeba dodać toolchain do etapu deps.
+# Moduły natywne: instalacja better-sqlite3 może wymagać kompilacji przez node-gyp.
+# Toolchain pozostaje wyłącznie w etapie deps; runtime dostaje gotowe moduły.
 
 ARG NODE_VERSION=24-bookworm-slim
 
 # ---------- deps ----------
 FROM node:${NODE_VERSION} AS deps
 WORKDIR /app
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 # `npm ci` respektuje lockfile — build jest powtarzalny.
 RUN npm ci --include=dev

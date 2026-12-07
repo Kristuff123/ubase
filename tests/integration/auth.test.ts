@@ -112,7 +112,7 @@ describe("logowanie", () => {
     expect(row.locked_until).toBeGreaterThan(Date.now());
 
     // Rate limiter (5 prób/15 min) też już zadziałał — czyścimy go, żeby sprawdzić samą blokadę konta.
-    clearRateLimits();
+    clearRateLimits(db);
     const res = await loginRoute.POST(loginRequest(u.username, PASSWORD));
     // Blokada konta zwraca 429 (ta sama semantyka co rate limit: „spróbuj później”).
     expect(res.status).toBe(429);

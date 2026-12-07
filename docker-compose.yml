@@ -87,6 +87,74 @@ services:
           node scripts/backup.cjs /backups || echo "Backup nieudany — ponowna próba za 6 h"
           sleep 21600
         done
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Próba restore na ostatniej opublikowanej kopii, bez dostępu do wolumenu /data.
+  # Pierwsza próba od razu, potem co 7 dni; po błędzie ponownie za godzinę.
+  # Stan unhealthy wymaga reakcji operatora (docker compose ps/logs restore-check).
+  restore-check:
+    image: userbase:latest
+    restart: unless-stopped
+    depends_on:
+      backup:
+        condition: service_started
+    environment:
+      USERBASE_BACKUP_DIR: /backups
+      USERBASE_RESTORE_CHECK_INTERVAL: "${USERBASE_RESTORE_CHECK_INTERVAL:-604800}"
+      USERBASE_KEK_FILE: /run/secrets/kek
+      USERBASE_BACKUP_KEY_FILE: /run/secrets/backup_key
+      TZ: Europe/Warsaw
+    secrets:
+      - kek
+      - backup_key
+    volumes:
+      - userbase-backups:/backups:ro
+    read_only: true
+    network_mode: none
+    tmpfs:
+      - /tmp:mode=1777
+    entrypoint:
+      - /usr/bin/tini
+      - --
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        interval="$${USERBASE_RESTORE_CHECK_INTERVAL}"
+        case "$$interval" in
+          ''|*[!0-9]*) exit 1 ;;
+        esac
+        [ "$$interval" -gt 0 ] || exit 1
+        while true; do
+          if node scripts/restore-check.cjs /backups; then
+            touch /tmp/restore-check.ok
+            delay="$$interval"
+          else
+            rm -f /tmp/restore-check.ok
+            delay=3600
+          fi
+          sleep "$$delay" &
+          wait $$!
+        done
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/restore-check.ok"]
+      interval: 1m
+      timeout: 5s
+      start_period: 10m
+      retries: 1
     security_opt:
       - no-new-privileges:true
     cap_drop:

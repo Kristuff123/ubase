@@ -18,7 +18,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (!canReveal(ctx.user.role)) {
       return NextResponse.json({ error: "Rola nie pozwala na podejrzenie sekretu", code: "forbidden" }, { status: 403 });
     }
-    const limit = rateLimit(`reveal:${ctx.user.id}`, LIMITS.reveal.limit, LIMITS.reveal.windowMs);
+    const limit = rateLimit(ctx.db, `reveal:${ctx.user.id}`, LIMITS.reveal.limit, LIMITS.reveal.windowMs);
     if (!limit.allowed) {
       return NextResponse.json(
         { error: `Zbyt wiele podejrzeń. Spróbuj za ${limit.retryAfterSeconds} s.`, code: "rate_limited" },

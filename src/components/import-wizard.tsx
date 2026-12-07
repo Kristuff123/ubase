@@ -41,6 +41,8 @@ function csrfToken(): string {
 export function ImportWizard() {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [file, setFile] = useState<File | null>(null);
+  const [sheetNames, setSheetNames] = useState<string[]>([]);
+  const [sheetName, setSheetName] = useState("");
   const [columns, setColumns] = useState<string[]>([]);
   const [mapping, setMapping] = useState<Record<string, ColumnKey>>({});
   const [suggested, setSuggested] = useState<Record<string, ColumnKey>>({});
@@ -71,6 +73,7 @@ export function ImportWizard() {
     try {
       const form = new FormData();
       form.set("file", file);
+      if (sheetName) form.set("sheetName", sheetName);
       form.set("mapping", JSON.stringify(mapping));
       if (Object.keys(resolution).length > 0) form.set("unitResolution", JSON.stringify(resolution));
       form.set("createMissingUnits", createMissingUnits ? "1" : "0");
@@ -100,9 +103,9 @@ export function ImportWizard() {
     }
   };
 
-  const upload = async (selected: File) => {
-    if (!selected.name.toLowerCase().endsWith(".xlsx")) {
-      setError("Dozwolone są wyłącznie pliki .xlsx (Excel 2007+).");
+  const upload = async (selected: File, selectedSheet?: string) => {
+    if (!/\.(xlsx|csv)$/i.test(selected.name)) {
+      setError("Dozwolone są wyłącznie pliki .xlsx lub .csv (UTF-8).");
       return;
     }
     if (selected.size > 10 * 1024 * 1024) {
@@ -111,10 +114,21 @@ export function ImportWizard() {
     }
     setError(null);
     setFile(selected);
+    setPreview(null);
+    setResult(null);
+    setResolution({});
+    setCreateMissingUnits(false);
+    setOnlyValid(true);
+    setSheetName(selectedSheet ?? "");
+    setSheetNames([]);
+    setColumns([]);
+    setMapping({});
+    setSuggested({});
     setBusy(true);
     try {
       const form = new FormData();
       form.set("file", selected);
+      if (selectedSheet) form.set("sheetName", selectedSheet);
       const response = await fetch("/api/import/preview", {
         method: "POST",
         headers: { "X-CSRF-Token": csrfToken() },
@@ -123,7 +137,13 @@ export function ImportWizard() {
       const data = (await response.json()) as Record<string, unknown>;
       if (!response.ok) throw new ApiError(response.status, String(data.error ?? "Nie udało się odczytać pliku"), "error");
 
-      const sheet = data.sheet as { columns: string[] };
+      if (data.phase === "sheets") {
+        setSheetNames(data.sheetNames as string[]);
+        setStep(1);
+        return;
+      }
+      const sheet = data.sheet as { name?: string; columns: string[] };
+      setSheetName(sheet.name ?? "");
       const payload = data.preview as ImportPreview;
       const suggestion = (payload.suggestedMapping ?? {}) as Record<string, ColumnKey>;
       setColumns(sheet.columns);
@@ -162,6 +182,7 @@ export function ImportWizard() {
       try {
         const form = new FormData();
         form.set("file", file);
+        if (sheetName) form.set("sheetName", sheetName);
         form.set("mapping", JSON.stringify(mapping));
         if (Object.keys(nextResolution).length > 0) form.set("unitResolution", JSON.stringify(nextResolution));
         form.set("createMissingUnits", nextCreateMissing ? "1" : "0");
@@ -179,7 +200,7 @@ export function ImportWizard() {
         setBusy(false);
       }
     },
-    [file, mapping],
+    [file, mapping, sheetName],
   );
 
   const missingRequired = !mapping || (!Object.values(mapping).includes("firstName") && !Object.values(mapping).includes("fullName")) ||
@@ -190,7 +211,7 @@ export function ImportWizard() {
       <header className="mb-6">
         <h1 className="text-[20px] font-semibold tracking-tight">Import z Excela</h1>
         <p className="mt-0.5 text-[12.5px] text-[var(--ub-text-dim)]">
-          Wgraj plik .xlsx — kolumny dopasujesz w następnym kroku. Import dodaje osoby, nie nadpisuje istniejących.
+          Wgraj plik .xlsx lub .csv (UTF-8) — wybierz arkusz i dopasuj kolumny. Import dodaje osoby, nie nadpisuje istniejących.
         </p>
       </header>
 
@@ -236,7 +257,7 @@ export function ImportWizard() {
             event.preventDefault();
             setDragging(false);
             const dropped = event.dataTransfer.files[0];
-            if (dropped) void upload(dropped);
+            if (dropped && !busy) void upload(dropped);
           }}
           className={`ub-card flex flex-col items-center justify-center px-6 py-16 text-center transition-colors ${
             dragging ? "border-[var(--ub-accent)] bg-[var(--ub-accent-soft)]" : ""
@@ -245,7 +266,8 @@ export function ImportWizard() {
           <input
             ref={inputRef}
             type="file"
-            accept=".xlsx"
+            accept=".xlsx,.csv"
+            disabled={busy}
             className="hidden"
             onChange={(event) => {
               const selected = event.target.files?.[0];
@@ -258,10 +280,31 @@ export function ImportWizard() {
               <path d="M17 8l-5-5-5 5M12 3v12" />
             </svg>
           </div>
-          <p className="text-[14px] font-medium">{busy ? "Wczytywanie pliku…" : "Przeciągnij plik .xlsx albo wybierz z dysku"}</p>
-          <p className="mt-1 text-[12px] text-[var(--ub-text-dim)]">Pierwszy wiersz to nagłówki. Limit 10 MB, do 5000 wierszy.</p>
+          <p className="text-[14px] font-medium">{busy ? "Wczytywanie pliku…" : "Przeciągnij plik .xlsx lub .csv albo wybierz z dysku"}</p>
+          <p className="mt-1 text-[12px] text-[var(--ub-text-dim)]">Pierwszy wiersz to nagłówki. Limit 10 MB, 5000 wierszy i 100 kolumn. CSV: przecinek lub średnik.</p>
           <button type="button" onClick={() => inputRef.current?.click()} disabled={busy} className="ub-btn ub-btn-primary mt-4">
             Wybierz plik
+          </button>
+        </div>
+      )}
+
+      {step === 1 && file && sheetNames.length > 1 && (
+        <div className="ub-card mt-4 p-4">
+          <label className="block text-[12.5px] font-medium">
+            Arkusz do importu
+            <select
+              value={sheetName}
+              onChange={(event) => setSheetName(event.target.value)}
+              disabled={busy}
+              className="ub-input mt-2 w-full"
+            >
+              <option value="">— wybierz jeden arkusz —</option>
+              {sheetNames.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <p className="mt-2 text-[11.5px] text-[var(--ub-text-dim)]">Plik: {file.name}. Zaimportowany zostanie tylko wybrany arkusz.</p>
+          <button type="button" onClick={() => void upload(file, sheetName)} disabled={busy || !sheetName} className="ub-btn ub-btn-primary mt-3">
+            Wczytaj arkusz
           </button>
         </div>
       )}
@@ -271,7 +314,7 @@ export function ImportWizard() {
           <div className="border-b border-[var(--ub-border)] px-4 py-3">
             <h2 className="text-[14px] font-semibold">Dopasuj kolumny</h2>
             <p className="text-[11.5px] text-[var(--ub-text-dim)]">
-              Plik: {file?.name}. Sugestie zaznaczone automatycznie — sprawdź je.
+              Plik: {file?.name}. {sheetName && `Arkusz: ${sheetName}. `}Sugestie zaznaczone automatycznie — sprawdź je.
             </p>
           </div>
           <div className="ub-divide max-h-[28rem] overflow-y-auto">
@@ -293,7 +336,7 @@ export function ImportWizard() {
             ))}
           </div>
           <div className="flex items-center justify-between gap-2 border-t border-[var(--ub-border)] px-4 py-3">
-            <button type="button" onClick={() => { setStep(1); setFile(null); setPreview(null); }} className="ub-btn ub-btn-secondary">
+            <button type="button" onClick={() => { setStep(1); setFile(null); setPreview(null); setSheetNames([]); setSheetName(""); }} disabled={busy} className="ub-btn ub-btn-secondary">
               Wstecz
             </button>
             <div className="flex items-center gap-3">
@@ -338,7 +381,8 @@ export function ImportWizard() {
                   <div key={name} className="flex flex-wrap items-center gap-2">
                     <span className="min-w-[140px] flex-1 truncate text-[12.5px]">{name}</span>
                     <select
-                      value={resolution[name] ?? ""}
+                      value={Object.hasOwn(resolution, name) ? resolution[name] : ""}
+                      disabled={busy}
                       onChange={(event) => {
                         const nextResolution = { ...resolution, [name]: event.target.value };
                         setResolution(nextResolution);
@@ -360,6 +404,7 @@ export function ImportWizard() {
                 <input
                   type="checkbox"
                   checked={createMissingUnits}
+                  disabled={busy}
                   onChange={(event) => {
                     const next = event.target.checked;
                     setCreateMissingUnits(next);
@@ -415,7 +460,8 @@ export function ImportWizard() {
             <input
               type="checkbox"
               checked={onlyValid}
-              onChange={(event) => setOnlyValid(event.target.checked)}
+              disabled={busy}
+              onChange={(event) => { setOnlyValid(event.target.checked); setError(null); }}
               className="h-3.5 w-3.5 accent-[var(--ub-accent)]"
             />
             Importuj tylko wiersze bez błędów
@@ -425,8 +471,8 @@ export function ImportWizard() {
             <button type="button" onClick={() => setStep(2)} className="ub-btn ub-btn-secondary">
               Wstecz
             </button>
-            <button type="button" onClick={() => void send("commit")} disabled={busy || (onlyValid && preview.importable === 0)} className="ub-btn ub-btn-primary">
-              {busy ? "Zapisywanie…" : `Zaimportuj ${onlyValid ? preview.importable : preview.summary.total} osób`}
+            <button type="button" onClick={() => void send("commit")} disabled={busy || preview.importable === 0 || error !== null} className="ub-btn ub-btn-primary">
+              {busy ? "Zapisywanie…" : `Zaimportuj ${preview.importable} osób`}
             </button>
           </div>
         </div>
@@ -462,6 +508,9 @@ export function ImportWizard() {
                 setPreview(null);
                 setResult(null);
                 setResolution({});
+                setSheetNames([]);
+                setSheetName("");
+                setError(null);
               }}
               className="ub-btn ub-btn-secondary"
             >

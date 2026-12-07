@@ -15,7 +15,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -244,6 +244,31 @@ describe("kopia zapasowa — pełny cykl", () => {
 });
 
 describe("kopia zapasowa — kolizje i retencja", () => {
+  it("publikuje wyłącznie kompletną zweryfikowaną kopię i sprząta błąd przed publikacją", () => {
+    seedDatabase();
+    const probe = path.join(workDir, "publish-probe.cjs");
+    const observed = path.join(workDir, "observed.json");
+    // Wstrzyknięcie uszkodzenia dysku po prawdziwym szyfrowaniu, przed weryfikacją.
+    // Nie zastępujemy szyfrowania ani weryfikacji; oba wykonują rzeczywistą pracę.
+    writeFileSync(probe, `
+      const fs = require('node:fs');
+      const lib = require(${JSON.stringify(path.join(SCRIPTS, "lib.cjs"))});
+      const encrypt = lib.encryptFile;
+      lib.encryptFile = async (...args) => {
+        await encrypt(...args);
+        fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify(fs.readdirSync(${JSON.stringify(backupDir)}).filter(name => /\\.db(\\.enc)?$/.test(name))));
+        fs.writeFileSync(args[1], 'uszkodzony plik');
+      };
+    `);
+    const dir = path.join(workDir, "publish-tmp");
+    mkdirSync(dir);
+    const result = run("backup.cjs", [backupDir], { NODE_OPTIONS: `--require=${probe}`, TMPDIR: dir });
+    expect(result.status).toBe(1);
+    expect(JSON.parse(readFileSync(observed, "utf8"))).toEqual([]);
+    expect(readdirSync(backupDir)).toEqual([]);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
   it("trzy kopie wykonane w tej samej sekundzie nie nadpisują się", () => {
     seedDatabase();
     for (let i = 0; i < 3; i += 1) {
@@ -319,9 +344,10 @@ describe("odtwarzanie — ścieżki błędów", () => {
     expect(run("backup.cjs", [backupDir], { USERBASE_BACKUP_KEY: undefined }).status).toBe(0);
     const plain = path.join(backupDir, backups(".db$")[0]);
 
-    // Uszkodzenie w środku pliku — SQLite musi to zauważyć.
+    // Nadpisanie wolnych bajtów w środku zależy od liczby migracji i może być
+    // niewidoczne dla SQLite. Uszkadzamy wymagany nagłówek zamiast pustej strony.
     const data = readFileSync(plain);
-    data.fill(0, Math.floor(data.length / 2), Math.floor(data.length / 2) + 64);
+    data.fill(0, 0, 16);
     writeFileSync(plain, data);
 
     const restore = run("restore.cjs", [plain], { USERBASE_BACKUP_KEY: undefined });
@@ -441,6 +467,139 @@ describe("szyfrowanie pliku kopii", () => {
       ivs.add(raw.subarray(4, 16).toString("hex"));
     }
     expect(ivs.size).toBe(2);
+  });
+});
+
+describe("okresowy test odtworzenia", () => {
+  function scratch(): string {
+    const dir = path.join(workDir, "private-tmp");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function assertSafe(result: OpsResult, dir: string): void {
+    expect(readdirSync(dir)).toEqual([]);
+    for (const secret of [kek, backupKey, "tajne-haslo-axel-123", "Kowalski", "jan.kowalski"]) {
+      expect(result.output).not.toContain(secret);
+    }
+  }
+
+  it("odtwarza najnowszy snapshot, porównuje jego liczniki i nie dotyka żywej bazy", () => {
+    seedDatabase();
+    expect(run("backup.cjs", [backupDir]).status).toBe(0);
+    const original = path.join(backupDir, backups()[0]);
+    const selected = path.join(backupDir, "userbase-2099-01-01T00-00-00-000Z-10.db.enc");
+    copyFileSync(original, selected);
+    // Kolejność sufiksów jest numeryczna; nie wybieramy -9 ani nieopublikowanego pliku.
+    writeFileSync(path.join(backupDir, "userbase-2099-01-01T00-00-00-000Z-9.db.enc"), "uszkodzony");
+    writeFileSync(path.join(backupDir, "userbase-2099-02-01T00-00-00-000Z.db.enc.partial"), "w trakcie zapisu");
+    const mutate = spawnSync(process.execPath, ["-e", `
+      const lib = require(${JSON.stringify(path.join(SCRIPTS, "lib.cjs"))});
+      const db = lib.openDb();
+      db.prepare("INSERT INTO workers (first_name,last_name,status,search_blob,created_at,updated_at) VALUES ('Anna','Nowak','aktywny','anna nowak',1,1)").run();
+      db.close();
+    `], { cwd: ROOT, env: env(), encoding: "utf8" });
+    expect(mutate.status, mutate.stderr).toBe(0);
+    const liveBefore = readFileSync(dbPath);
+    const inputBefore = readFileSync(selected);
+    const dir = scratch();
+
+    const result = run("restore-check.cjs", [], { USERBASE_BACKUP_DIR: backupDir, TMPDIR: dir });
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain("Test odtworzenia OK");
+    expect(result.output).toContain("-10.db.enc");
+    expect(result.output).toContain('"workers":1');
+    expect(result.output).toContain('"accesses":1');
+    expect(result.output).toContain('"app_users":1');
+    expect(result.output).toContain('"audit_events":2');
+    expect(result.output).toContain("Sekrety sprawdzone: 1");
+    expect(readFileSync(dbPath)).toEqual(liveBefore);
+    expect(readFileSync(selected)).toEqual(inputBefore);
+    expect(readdirSync(path.dirname(dbPath))).toEqual(["userbase.db"]);
+    assertSafe(result, dir);
+  });
+
+  it("przyjmuje jawny plik tylko do odczytu bez zmiany zawartości, mtime i sidecarów", () => {
+    seedDatabase();
+    expect(run("backup.cjs", [backupDir], { USERBASE_BACKUP_KEY: undefined }).status).toBe(0);
+    const source = path.join(backupDir, backups()[0]);
+    chmodSync(source, 0o400);
+    const before = readFileSync(source);
+    const mtime = statSync(source).mtimeMs;
+    const dir = scratch();
+    const result = run("restore-check.cjs", [source], { TMPDIR: dir });
+    expect(result.status, result.output).toBe(0);
+    expect(readFileSync(source)).toEqual(before);
+    expect(statSync(source).mtimeMs).toBe(mtime);
+    expect(readdirSync(backupDir)).toEqual([path.basename(source)]);
+    assertSafe(result, dir);
+  });
+
+  it.each([
+    ["klucz kopii", "encrypted", "backup-key"],
+    ["KEK", "encrypted", "kek"],
+    ["uszkodzony szyfrogram", "encrypted", "corrupt"],
+    ["niepoprawny plik SQLite", "plain", "corrupt"],
+    ["łańcuch audytu", "plain", "audit"],
+    ["wycofany DEK", "plain", "retired-key"],
+    ["sekret dostępu", "plain", "secret"],
+    ["sekret TOTP", "plain", "totp"],
+    ["kody odzyskiwania", "plain", "recovery"],
+  ])("odrzuca błąd: %s i sprząta prywatny katalog", (_label, format, failure) => {
+    seedDatabase();
+    expect(run("backup.cjs", [backupDir], format === "plain" ? { USERBASE_BACKUP_KEY: undefined } : {}).status).toBe(0);
+    const source = path.join(backupDir, backups()[0]);
+    if (failure === "corrupt") writeFileSync(source, "uszkodzony plik");
+    const statements: Record<string, string> = {
+      audit: "DROP TRIGGER audit_events_no_update; UPDATE audit_events SET summary = 'podmienione' WHERE seq = 1;",
+      "retired-key": "INSERT INTO crypto_keys (version,wrapped_dek,created_at,retired_at) VALUES (99,'invalid',1,1);",
+      secret: "UPDATE access_fields SET value_enc = 'invalid' WHERE value_enc IS NOT NULL;",
+      totp: "UPDATE app_users SET totp_secret_enc = 'invalid';",
+      recovery: "UPDATE app_users SET recovery_codes_enc = 'invalid';",
+    };
+    if (statements[failure]) {
+      const tamper = spawnSync(process.execPath, ["-e", `
+        const lib = require(${JSON.stringify(path.join(SCRIPTS, "lib.cjs"))});
+        const db = lib.openDb(process.argv[1]);
+        db.exec(process.argv[2]);
+        db.close();
+      `, source, statements[failure]], { cwd: ROOT, env: env(), encoding: "utf8" });
+      expect(tamper.status, tamper.stderr).toBe(0);
+    }
+    const inputBefore = readFileSync(source);
+    const liveBefore = readFileSync(dbPath);
+    const dir = scratch();
+    const overrides: Record<string, string> = { TMPDIR: dir };
+    if (failure === "backup-key") overrides.USERBASE_BACKUP_KEY = newKey();
+    if (failure === "kek") overrides.USERBASE_KEK = newKey();
+    const result = run("restore-check.cjs", [source], overrides);
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain("Test odtworzenia nieudany");
+    expect(result.output).not.toContain("Test odtworzenia OK");
+    expect(readFileSync(source)).toEqual(inputBefore);
+    expect(readFileSync(dbPath)).toEqual(liveBefore);
+    assertSafe(result, dir);
+    for (const value of Object.values(overrides)) expect(result.output).not.toContain(value);
+  });
+
+  it("zgłasza brak kopii oraz odrzuca bazę aplikacji i dowiązania jako wejście", () => {
+    seedDatabase();
+    mkdirSync(backupDir);
+    const dir = scratch();
+    const empty = run("restore-check.cjs", [backupDir], { TMPDIR: dir });
+    expect(empty.status).toBe(1);
+    expect(empty.output).toContain("Brak kopii");
+    const original = readFileSync(dbPath);
+    const live = run("restore-check.cjs", [dbPath], { TMPDIR: dir });
+    expect(live.status).toBe(1);
+    expect(live.output).toContain("bazy aplikacji");
+    const link = path.join(backupDir, "userbase-2099-01-01T00-00-00-000Z.db");
+    symlinkSync(dbPath, link);
+    const symlink = run("restore-check.cjs", [link], { TMPDIR: dir });
+    expect(symlink.status).toBe(1);
+    expect(symlink.output).toContain("dowiązania");
+    expect(readFileSync(dbPath)).toEqual(original);
+    assertSafe(symlink, dir);
   });
 });
 

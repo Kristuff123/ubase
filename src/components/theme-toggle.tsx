@@ -1,23 +1,36 @@
 "use client";
 
 /** Przełącznik motywu ciemny/jasny, zapamiętywany w localStorage. */
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+
+function getTheme() {
+  return window.localStorage.getItem("ub-theme") === "light" ? "light" : "dark";
+}
+
+function getServerTheme() {
+  return "dark" as const;
+}
+
+function subscribeTheme(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener("ub-theme-change", onChange);
+  return () => {
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener("ub-theme-change", onChange);
+  };
+}
 
 export function ThemeToggle() {
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const theme = useSyncExternalStore(subscribeTheme, getTheme, getServerTheme);
 
   useEffect(() => {
-    const stored = window.localStorage.getItem("ub-theme");
-    const initial = stored === "light" ? "light" : "dark";
-    setTheme(initial);
-    document.documentElement.dataset.theme = initial;
-  }, []);
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   const toggle = () => {
     const next = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    document.documentElement.dataset.theme = next;
     window.localStorage.setItem("ub-theme", next);
+    window.dispatchEvent(new Event("ub-theme-change"));
   };
 
   return (

@@ -32,6 +32,10 @@ export function CommandPalette({
   onClose: () => void;
   role: string;
 }) {
+  return open ? <CommandPaletteContent onClose={onClose} role={role} /> : null;
+}
+
+function CommandPaletteContent({ onClose, role }: { onClose: () => void; role: string }) {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Result[]>([]);
@@ -39,19 +43,12 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setResults([]);
-      setCursor(0);
-      setTimeout(() => inputRef.current?.focus(), 20);
-    }
-  }, [open]);
+    const timer = setTimeout(() => inputRef.current?.focus(), 20);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
-    if (!open || query.trim().length < 2) {
-      setResults([]);
-      return;
-    }
+    if (query.trim().length < 2) return;
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
@@ -70,7 +67,7 @@ export function CommandPalette({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, open]);
+  }, [query]);
 
   const sections = SECTIONS.filter((section) =>
     section.href === "/import" || section.href === "/administracja" ? ["admin", "operator"].includes(role) : true,
@@ -95,8 +92,6 @@ export function CommandPalette({
     onClose();
   };
 
-  if (!open) return null;
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[12vh] backdrop-blur-sm"
@@ -120,6 +115,7 @@ export function CommandPalette({
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
+              setResults([]);
               setCursor(0);
             }}
             onKeyDown={(event) => {

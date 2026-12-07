@@ -21,8 +21,8 @@ test.describe("audyt", () => {
     await expect(page.getByRole("cell", { name: /Logowanie/ }).first()).toBeVisible();
     await expect(page.getByRole("option", { name: /Wszystkie akcje \(\d+\)/ })).toBeAttached();
 
-    // Licznik w stopce mówi, ile wierszy widać.
-    await expect(page.getByText(/Pokazano \d+ z \d+ wczytanych zdarzeń/)).toBeVisible();
+    // Licznik w stopce mówi, ile wierszy widać i ile jest w całym filtrze.
+    await expect(page.getByText(/Pokazano \d+–\d+ z \d+ zdarzeń\./)).toBeVisible();
   });
 
   test("weryfikacja integralności przechodzi na zdrowym łańcuchu", async ({ page }) => {
@@ -112,6 +112,70 @@ test.describe("audyt", () => {
     expect(body.events.length).toBeGreaterThan(0);
     expect(body.events[0].action).toBe("audit.exported");
     expect(body.events[0].summary).toMatch(/Wyeksportowano log audytowy/);
+  });
+
+  test("wyszukiwanie działa po stronie serwera, także po polskiej etykiecie", async ({ page }) => {
+    // Filtr q jest globalny — przeszukuje cały log, nie tylko wczytaną stronę.
+    // Etykieta „Eksport logu” istnieje wyłącznie w tłumaczeniu, nie w bazie,
+    // więc trafienie dowodzi, że serwer uwzględnia ACTION_LABELS.
+    await page.request.get("/api/audit/export");
+
+    const response = await page.request.get("/api/audit?q=Eksport%20logu&limit=50");
+    const body = (await response.json()) as { events: { action: string }[]; total: number };
+    expect(body.total).toBeGreaterThan(0);
+    expect(body.events.every((event) => event.action === "audit.exported")).toBe(true);
+
+    // UI pokazuje wynik serwera — po filtrze w tabeli nie ma logowań.
+    await page.getByLabel("Filtruj zdarzenia").fill("Eksport logu");
+    await expect(page.locator("tbody .ub-chip").first()).toHaveText("Eksport logu");
+    const chips = await page.locator("tbody .ub-chip").allInnerTexts();
+    expect(chips.length).toBeGreaterThan(0);
+    expect(chips.every((text) => text === "Eksport logu")).toBe(true);
+  });
+
+  test("offset API zwraca rozłączne strony, a UI pokazuje licznik z total", async ({ page }) => {
+    // Ponad 200 zdarzeń w jednym przebiegu E2E to za dużo — zamiast generować
+    // dane, sprawdzamy kontrakt API na małych stronach i licznik UI.
+    const first = await page.request.get("/api/audit?limit=2&offset=0");
+    const firstBody = (await first.json()) as { events: { seq: number }[]; total: number };
+    expect(firstBody.total).toBeGreaterThan(2);
+
+    const second = await page.request.get("/api/audit?limit=2&offset=2");
+    const secondBody = (await second.json()) as { events: { seq: number }[] };
+    // Strony nie mogą się pokrywać — inaczej offset jest ignorowany.
+    expect(secondBody.events.map((event) => event.seq)).not.toEqual(firstBody.events.map((event) => event.seq));
+
+    // Licznik pokazuje realny total, a nie liczbę wczytanych wierszy.
+    await expect(page.getByText(/Pokazano 1–\d+ z \d+ zdarzeń\./)).toBeVisible();
+  });
+
+  test("przejście na następną stronę zmienia zdarzenia i wraca na początek", async ({ page }) => {
+    // Stronicowanie serwerowe wymaga >200 zdarzeń, żeby w ogóle było co przewracać.
+    // Eksport dopisuje zdarzenie audytowe, więc generujemy je partiami po 25
+    // równolegle — sekwencyjne 205 żądań przekroczyłoby limit czasu testu.
+    const batches = 9;
+    for (let batch = 0; batch < batches; batch += 1) {
+      await Promise.all(
+        Array.from({ length: 25 }, () => page.request.get("/api/audit/export")),
+      );
+    }
+
+    await page.goto("/audyt");
+    const next = page.getByRole("button", { name: "Następna" });
+    const previous = page.getByRole("button", { name: "Poprzednia" });
+    await expect(next).toBeEnabled();
+    await expect(previous).toBeDisabled();
+
+    const firstSeq = await page.locator("tbody tr td").first().innerText();
+    await next.click();
+    // Licznik po przejściu zaczyna się od 201, a pierwszy wiersz jest inny.
+    await expect(page.getByText(/Pokazano 201–\d+ z \d+ zdarzeń\./)).toBeVisible();
+    await expect(page.locator("tbody tr td").first()).not.toHaveText(firstSeq);
+    await expect(previous).toBeEnabled();
+
+    await previous.click();
+    await expect(page.getByText(/Pokazano 1–200 z \d+ zdarzeń\./)).toBeVisible();
+    await expect(page.locator("tbody tr td").first()).toHaveText(firstSeq);
   });
 
   test("audytor ma dostęp do audytu i może weryfikować", async ({ page }) => {

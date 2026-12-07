@@ -18,29 +18,35 @@ export function ReauthDialog({
   onClose: () => void;
   onSuccess: () => void;
 }) {
+  return open ? <ReauthDialogContent reason={reason} onClose={onClose} onSuccess={onSuccess} /> : null;
+}
+
+function ReauthDialogContent({
+  reason,
+  onClose,
+  onSuccess,
+}: {
+  reason?: string;
+  onClose: () => void;
+  onSuccess: () => void;
+}) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setPassword("");
-      setError(null);
-      setTimeout(() => inputRef.current?.focus(), 30);
-    }
-  }, [open]);
+    const timer = setTimeout(() => inputRef.current?.focus(), 30);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
     const handler = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [open, onClose]);
-
-  if (!open) return null;
+  }, [onClose]);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();

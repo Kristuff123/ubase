@@ -6,17 +6,21 @@ Ten katalog zawiera klucze kryptograficzne. **Nigdy nie commituj ich do repozyto
 
 | Plik | Przeznaczenie |
 |------|---------------|
-| `kek` | Klucz główny (KEK) — 32 bajty w base64. Bez niego baza jest nieczytelna. |
+| `kek` | Klucz główny (KEK) — 32 bajty w base64. Bez niego nie można odszyfrować sekretów; metadane SQLite pozostają jawne. |
 | `backup_key` | Klucz szyfrowania kopii zapasowych — 32 bajty w base64. |
 
 ## Generowanie
 
+Z katalogu głównego repozytorium:
+
 ```bash
-mkdir -p deploy/secrets
-node -e "console.log(require('crypto').randomBytes(32).toString('base64'))" > deploy/secrets/kek
-node -e "console.log(require('crypto').randomBytes(32).toString('base64'))" > deploy/secrets/backup_key
-chmod 600 deploy/secrets/kek deploy/secrets/backup_key
+node scripts/deploy-init.cjs
 ```
+
+Skrypt tworzy brakujące klucze z uprawnieniami `0600` i pomija istniejące pliki.
+Nie generuj nowych kluczy przez przekierowanie `>` na istniejące pliki — nadpisanie
+KEK odcina dostęp do dotychczasowych sekretów. Rotację wykonuj dedykowanym
+`npm run key:rotate-kek`, z kopią dotychczasowego klucza w sejfie.
 
 ## Przechowywanie
 

@@ -1,7 +1,7 @@
 /** GET /api/audit — log zdarzeń z filtrami; GET /api/audit/verify — weryfikacja łańcucha. */
 import { NextResponse } from "next/server";
 import { requireUser } from "@/lib/auth/context";
-import { readAuditRange } from "@/lib/audit/log";
+import { countAuditRange, parseAuditParams, readAuditRange } from "@/lib/audit/log";
 import { handleApiError } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -10,20 +10,13 @@ export async function GET(request: Request) {
   try {
     const ctx = await requireUser();
     const url = new URL(request.url);
-    const from = url.searchParams.get("from");
-    const to = url.searchParams.get("to");
-    const rows = readAuditRange(ctx.db, {
-      from: from ? Date.parse(from) : undefined,
-      to: to ? Date.parse(to) : undefined,
-      actorId: url.searchParams.get("actor") ? Number(url.searchParams.get("actor")) : undefined,
-      action: url.searchParams.get("action") ?? undefined,
-      entityType: url.searchParams.get("entityType") ?? undefined,
-      entityId: url.searchParams.get("entityId") ? Number(url.searchParams.get("entityId")) : undefined,
-      limit: Number(url.searchParams.get("limit") ?? 100),
-      offset: Number(url.searchParams.get("offset") ?? 0),
-    });
+    const filter = parseAuditParams(url.searchParams);
+    const rows = readAuditRange(ctx.db, filter);
 
     return NextResponse.json({
+      total: countAuditRange(ctx.db, filter),
+      limit: filter.limit,
+      offset: filter.offset,
       events: rows.map((row) => ({
         seq: row.seq,
         at: row.at,

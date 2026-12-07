@@ -57,7 +57,7 @@ export function AccessFormDialog({
   const [generating, setGenerating] = useState<string | null>(null);
 
   const category = categories.find((item) => item.id === categoryId) ?? categories[0];
-  const schema = category?.fields ?? [];
+  const schema = useMemo(() => category?.fields ?? [], [category]);
 
   const visible = useMemo(() => {
     return schema.filter((field) => {
@@ -332,8 +332,6 @@ export function AccessFormDialog({
 
             const isSecret = Boolean(field.secret || field.type === "password");
             const kept = text === KEEP_SECRET;
-            const isChipNumber = category.slug === "chip" && field.key === "number";
-            const isHex = values.number_format === "szesnastkowo";
 
             return (
               <div key={field.key}>

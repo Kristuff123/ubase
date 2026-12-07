@@ -59,7 +59,7 @@ export type TestUser = {
 export function resetRequestState(): void {
   holder.cookies.clear();
   holder.headers.clear();
-  clearRateLimits();
+  clearRateLimits(holder.db);
 }
 
 /** Świeża baza w pamięci, ustawiona jako baza aplikacji. */

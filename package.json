@@ -17,7 +17,8 @@
     "key:rotate-kek": "node scripts/rotate-kek.cjs",
     "cli": "node scripts/cli.cjs",
     "deploy:init": "node scripts/deploy-init.cjs",
-    "restore": "node scripts/restore.cjs"
+    "restore": "node scripts/restore.cjs",
+    "restore:check": "node scripts/restore-check.cjs"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.0.2",

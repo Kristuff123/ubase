@@ -6,7 +6,7 @@
  * Po sukcesie: przekierowanie do / lub wymuszona zmiana hasła.
  */
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useState } from "react";
 
 function LoginForm() {
   const router = useRouter();
@@ -15,13 +15,11 @@ function LoginForm() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() =>
+    params.get("expired") ? "Sesja wygasła — zaloguj się ponownie." : null,
+  );
   const [busy, setBusy] = useState(false);
   const [mustChange, setMustChange] = useState(false);
-
-  useEffect(() => {
-    if (params.get("expired")) setError("Sesja wygasła — zaloguj się ponownie.");
-  }, [params]);
 
   const submitCredentials = async (event: React.FormEvent) => {
     event.preventDefault();

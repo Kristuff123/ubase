@@ -46,3 +46,15 @@ jobs:
 
       - name: Lint
         run: npm run lint
+
+  image:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build production image
+        run: docker build --tag userbase:ci .

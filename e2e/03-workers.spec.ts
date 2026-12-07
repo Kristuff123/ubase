@@ -100,6 +100,25 @@ test.describe("pracownicy", () => {
 
     await expect(dialog.getByText(/Nieprawidłowe hasło|Nie udało się/i)).toBeVisible();
     await expect(page.getByText(SECRET_PASSWORD)).toHaveCount(0);
+
+    await dialog.getByRole("button", { name: "Anuluj" }).click();
+    await page.getByRole("button", { name: "pokaż", exact: true }).click();
+    const password = dialog.getByLabel("Hasło do konta");
+    await expect(password).toHaveValue("");
+    await expect(password).toBeFocused();
+    await expect(dialog.getByText(/Nieprawidłowe hasło|Nie udało się/i)).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Potwierdź", exact: true })).toBeDisabled();
+
+    await password.fill("niezapisane-haslo");
+    await password.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await page.getByRole("button", { name: "pokaż", exact: true }).click();
+    await expect(password).toHaveValue("");
+    await expect(password).toBeFocused();
+    await password.fill(ACCOUNTS.admin.password);
+    await dialog.getByRole("button", { name: "Potwierdź", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText(SECRET_PASSWORD)).toBeVisible();
   });
 
   test("dodanie dostępu z generatorem hasła", async ({ page }) => {
@@ -133,7 +152,8 @@ test.describe("pracownicy", () => {
     await expect(dialog.getByLabel("Format numeru chipa")).toHaveValue("dziesiętnie");
     await dialog.locator("#acc-title").fill("Chip — czytnik testowy");
     await dialog.getByLabel("Format numeru chipa").selectOption("szesnastkowo");
-    const number = dialog.getByLabel("Numer chipa", { exact: true });
+    // Etykieta pola wymaganego zawiera „ *” — dopasowanie po początku, nie exact.
+    const number = dialog.getByLabel(/^Numer chipa/);
     await number.pressSequentially("04A1B2C3");
     await number.press("Enter");
     await expect(dialog).toBeVisible();
@@ -146,9 +166,9 @@ test.describe("pracownicy", () => {
     await card.getByRole("button", { name: "Edytuj dostęp" }).click();
     const edit = page.getByRole("dialog", { name: "Edycja dostępu" });
     await expect(edit.getByLabel("Format numeru chipa")).toHaveValue("szesnastkowo");
-    await expect(edit.getByLabel("Numer chipa", { exact: true })).toHaveValue("04A1B2C3");
+    await expect(edit.getByLabel(/^Numer chipa/)).toHaveValue("04A1B2C3");
     await edit.getByLabel("Format numeru chipa").selectOption("dziesiętnie");
-    await edit.getByLabel("Numer chipa", { exact: true }).fill("0001234567");
+    await edit.getByLabel(/^Numer chipa/).fill("0001234567");
     await edit.getByRole("button", { name: "Zapisz zmiany", exact: true }).click();
     await expect(edit).toBeHidden();
     await expect(card.getByText("0001234567", { exact: true })).toBeVisible();

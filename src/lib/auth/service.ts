@@ -56,13 +56,13 @@ export async function login(
   params: { username: string; password: string; ip: string | null; userAgent: string | null },
 ): Promise<LoginResult> {
   const ipKey = `login:ip:${params.ip ?? "unknown"}`;
-  const ipLimit = rateLimit(ipKey, LIMITS.login.limit, LIMITS.login.windowMs);
+  const ipLimit = rateLimit(db, ipKey, LIMITS.login.limit, LIMITS.login.windowMs);
   if (!ipLimit.allowed) {
     throw new AuthError("rate_limited", `Zbyt wiele prób. Spróbuj ponownie za ${ipLimit.retryAfterSeconds} s.`);
   }
 
   const accountKey = `login:user:${params.username.toLowerCase()}`;
-  const accountLimit = rateLimit(accountKey, LIMITS.loginPerAccount.limit, LIMITS.loginPerAccount.windowMs);
+  const accountLimit = rateLimit(db, accountKey, LIMITS.loginPerAccount.limit, LIMITS.loginPerAccount.windowMs);
   if (!accountLimit.allowed) {
     throw new AuthError("rate_limited", "Zbyt wiele prób dla tego konta. Spróbuj później.");
   }
@@ -124,7 +124,7 @@ export async function login(
 
   // Sukces hasła: reset licznika prób.
   db.prepare("UPDATE app_users SET failed_attempts = 0, locked_until = NULL WHERE id = ?").run(user.id);
-  resetRateLimit(accountKey);
+  resetRateLimit(db, accountKey);
 
   const needs2fa = user.totp_enabled === 1;
   const session = createSession(db, {
@@ -155,7 +155,7 @@ export function completeTwoFactor(
   db: Db,
   params: { session: SessionRecord; user: AppUserRow; code: string; ip: string | null },
 ): void {
-  const limit = rateLimit(`totp:${params.user.id}`, LIMITS.totp.limit, LIMITS.totp.windowMs);
+  const limit = rateLimit(db, `totp:${params.user.id}`, LIMITS.totp.limit, LIMITS.totp.windowMs);
   if (!limit.allowed) {
     throw new AuthError("rate_limited", "Zbyt wiele prób kodu. Spróbuj później.");
   }
@@ -286,7 +286,7 @@ export async function reauthenticate(
   db: Db,
   params: { user: AppUserRow; password: string; ip: string | null },
 ): Promise<boolean> {
-  const limit = rateLimit(`reauth:${params.user.id}`, 10, 5 * 60 * 1000);
+  const limit = rateLimit(db, `reauth:${params.user.id}`, 10, 5 * 60 * 1000);
   if (!limit.allowed) throw new AuthError("rate_limited", "Zbyt wiele prób potwierdzenia hasła.");
   const ok = await verifyPassword(params.user.password_hash, params.password);
   appendAudit(db, {
